@@ -1,0 +1,255 @@
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+
+export const VERSION = 1;
+const difficulties = new Set(['normal', 'hard', 'very_hard']);
+const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const isText = (value, size) => typeof value === 'string' && value.length <= size
+  && value.trim().length > 0 && !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(value);
+const integerIn = (number, min, max) => Number.isInteger(number) && number >= min && number <= max;
+
+export class Lobby {
+  players = new Map();
+  rooms = new Map();
+  #passwordKey = randomBytes(32);
+  #passwordLimits = new Map();
+
+  constructor({ iceServers, publish, graceMs = 45000, roomLimit = 100, playerLimit = 600 }) {
+    Object.assign(this, { iceServers, publish, graceMs, roomLimit, playerLimit });
+  }
+
+  hello(client, message) {
+    if (message.v !== VERSION) {
+      client.send({ type: 'error', code: 'version' });
+      client.close(1002);
+      return;
+    }
+    const previous = typeof message.resume === 'string' && message.resume.length === 43
+      ? this.players.get(message.resume) : undefined;
+    let player = previous;
+    if (!player) {
+      if (this.players.size >= this.playerLimit) {
+        client.send({ type: 'error', code: 'busy' });
+        client.close(1013);
+        return;
+      }
+      player = { id: randomUUID(), token: randomBytes(32).toString('base64url'), room: null };
+      this.players.set(player.token, player);
+    }
+    clearTimeout(player.expiration);
+    const replaced = player.client;
+    player.client = client;
+    client.player = player;
+    replaced?.close(1000);
+    client.send({ type: 'welcome', v: VERSION, id: player.id, resume: player.token,
+      resumed: Boolean(previous), graceMs: this.graceMs });
+    client.send({ type: 'rooms', rooms: this.directory() });
+    if (player.room) {
+      const room = player.room;
+      const guests = player === room.host ? [...room.links.keys()] : [player];
+      for (const guest of guests) room.links.set(guest, this.#newLink());
+      this.#update(room);
+    } else {
+      client.send({ type: 'session', room: null });
+    }
+  }
+
+  disconnect(client) {
+    const player = client.player;
+    if (!player || player.client !== client) return;
+    player.client = null;
+    if (!player.room) {
+      this.players.delete(player.token);
+      return;
+    }
+    player.expiration = setTimeout(() => {
+      this.#leave(player);
+      this.players.delete(player.token);
+    }, this.graceMs);
+    player.expiration.unref();
+    this.#update(player.room);
+  }
+
+  close() {
+    for (const player of this.players.values()) clearTimeout(player.expiration);
+    this.players.clear();
+    this.rooms.clear();
+    this.#passwordLimits.clear();
+  }
+
+  directory() {
+    return [...this.rooms.values()].filter(room => room.host.client).map(room => this.#summary(room));
+  }
+
+  receive(client, message) {
+    const player = client.player;
+    if (player?.client !== client) return;
+    const req = message.req;
+    if (!integerIn(req, 1, 2147483647)) return client.send({ type: 'error', code: 'invalid' });
+    let error;
+    switch (message.type) {
+      case 'create': error = this.#create(player, message); break;
+      case 'join': error = this.#join(player, message); break;
+      case 'leave': this.#leave(player); break;
+      case 'keepalive': break;
+      case 'signal': error = this.#signal(player, message); break;
+      case 'retry': error = this.#retry(player, message); break;
+      default: error = 'invalid';
+    }
+    client.send(error ? { type: 'error', req, code: error } : { type: 'ok', req });
+  }
+
+  #summary(room) {
+    return { id: room.id, name: room.name, limit: room.limit, difficulty: room.difficulty,
+      allowInvasion: room.allowInvasion, count: room.members.size,
+      invasionOpen: room.allowInvasion && room.members.size < room.limit
+        && ![...room.members].some(member => member.role === 'invader') };
+  }
+
+  #identity(value) {
+    if (!isObject(value) || !isText(value.name, 48) || !integerIn(value.level, 1, 999)) return null;
+    return { name: value.name.trim(), level: value.level };
+  }
+
+  #password(roomId, password) {
+    return createHmac('sha256', this.#passwordKey).update(roomId).update(password).digest();
+  }
+
+  #newLink() {
+    return { id: randomUUID(), created: Date.now(), stage: 'offer' };
+  }
+
+  #create(player, message) {
+    if (player.room) return 'already_in_room';
+    const character = this.#identity(message.character);
+    if (!character || !isText(message.name, 48) || !isText(message.password, 64) || message.password.length < 4
+        || !integerIn(message.limit, 2, 6) || !difficulties.has(message.difficulty)
+        || typeof message.allowInvasion !== 'boolean') return 'invalid';
+    if (this.rooms.size >= this.roomLimit) return 'busy';
+    const id = randomUUID();
+    const room = { id, name: message.name.trim(), password: this.#password(id, message.password),
+      host: player, limit: message.limit, difficulty: message.difficulty, allowInvasion: message.allowInvasion,
+      members: new Set([player]), links: new Map() };
+    Object.assign(player, { room, character, role: 'host' });
+    this.rooms.set(id, room);
+    this.#update(room);
+  }
+
+  #allowPasswordAttempt(ip) {
+    const now = Date.now();
+    for (const [key, entry] of this.#passwordLimits) {
+      if (entry.until <= now) this.#passwordLimits.delete(key);
+    }
+    let entry = this.#passwordLimits.get(ip);
+    if (!entry) {
+      if (this.#passwordLimits.size >= 2048) return false;
+      entry = { until: now + 60000, count: 0 };
+      this.#passwordLimits.set(ip, entry);
+    }
+    return ++entry.count <= 12;
+  }
+
+  #join(player, message) {
+    if (player.room) return 'already_in_room';
+    const character = this.#identity(message.character);
+    if (!character || typeof message.room !== 'string' || !['ally', 'invader'].includes(message.role)) {
+      return 'invalid';
+    }
+    const room = this.rooms.get(message.room);
+    if (!room?.host.client) return 'room_unavailable';
+    if (room.members.size >= room.limit) return 'room_full';
+    if (message.role === 'ally') {
+      if (!this.#allowPasswordAttempt(player.client.ip)) return 'rate_limited';
+      if (!isText(message.password, 64) || message.password.length < 4
+          || !timingSafeEqual(room.password, this.#password(room.id, message.password))) return 'password';
+    } else if (!this.#summary(room).invasionOpen) {
+      return 'invasion_unavailable';
+    } else if ('password' in message) {
+      return 'invalid';
+    }
+    Object.assign(player, { room, character, role: message.role });
+    room.members.add(player);
+    room.links.set(player, this.#newLink());
+    this.#update(room);
+  }
+
+  #pair(player, message) {
+    const room = player.room;
+    if (!room || typeof message.to !== 'string' || typeof message.link !== 'string') return null;
+    const target = [...room.members].find(member => member.id === message.to && member !== player);
+    if (!target?.client || (player !== room.host && target !== room.host)) return null;
+    const guest = player === room.host ? target : player;
+    const link = room.links.get(guest);
+    return link?.id === message.link ? { target, guest, link } : null;
+  }
+
+  #signal(player, message) {
+    const pair = this.#pair(player, message);
+    if (!pair) return 'stale_link';
+    const expected = player.role === 'host' ? 'offer' : 'answer';
+    if (message.kind !== expected || pair.link.stage !== expected || typeof message.sdp !== 'string'
+        || message.sdp.length > 20000 || !message.sdp.startsWith('v=0\r\n')) return 'invalid_signal';
+    const lines = message.sdp.split('\r\n');
+    const media = lines.filter(line => line.startsWith('m='));
+    if (lines.some(line => /[\r\n\x00]/.test(line)) || media.length !== 1 || !/^m=application [0-9]+ UDP\/DTLS\/SCTP webrtc-datachannel$/.test(media[0])
+        || lines.filter(line => line.startsWith('a=candidate:')).length > 40) return 'invalid_signal';
+    pair.link.stage = expected === 'offer' ? 'answer' : 'complete';
+    pair.target.client.send({ type: 'signal', from: player.id, link: pair.link.id, kind: expected, sdp: message.sdp });
+  }
+
+  #retry(player, message) {
+    const pair = this.#pair(player, message);
+    if (!pair) return 'stale_link';
+    if (Date.now() - pair.link.created < 5000) return 'rate_limited';
+    player.room.links.set(pair.guest, this.#newLink());
+    this.#sessions(player.room);
+  }
+
+  #leave(player) {
+    const room = player.room;
+    if (!room) {
+      player.client?.send({ type: 'session', room: null });
+      return;
+    }
+    if (player === room.host) {
+      this.rooms.delete(room.id);
+      for (const member of room.members) this.#detach(member, 'room_closed');
+      this.publish();
+    } else {
+      room.members.delete(player);
+      room.links.delete(player);
+      this.#detach(player, 'left');
+      this.#update(room);
+    }
+  }
+
+  #detach(player, reason) {
+    player.room = null;
+    player.role = null;
+    player.character = null;
+    if (player.client) {
+      player.client.send({ type: 'session', room: null, reason });
+    } else {
+      clearTimeout(player.expiration);
+      this.players.delete(player.token);
+    }
+  }
+
+  #sessions(room) {
+    const summary = this.#summary(room);
+    for (const player of room.members) {
+      if (!player.client) continue;
+      const members = [...room.members].map(member => {
+        let link;
+        if (player === room.host) link = room.links.get(member)?.id;
+        else if (member === room.host) link = room.links.get(player)?.id;
+        return { id: member.id, role: member.role, character: member.character, online: Boolean(member.client), link };
+      });
+      player.client.send({ type: 'session', room: summary, self: player.id, members, ice: this.iceServers(player.id) });
+    }
+  }
+
+  #update(room) {
+    this.#sessions(room);
+    this.publish();
+  }
+}

@@ -1,0 +1,50 @@
+# Multiplayer Foundation · protocolo v1
+
+## Transporte e identidade
+
+O cliente Android abre `wss://dsrnativeenhanced-server.onrender.com/v1/lobby`. Cada frame de aplicação é um objeto JSON em texto UTF-8. O servidor aceita clientes nativos sem o header `Origin`. `GET /healthz` retorna `{"status":"ok","protocol":1}`. O serviço opera em uma instância, com salas, tokens e digests de senha em memória.
+
+Logo após conectar, envie `{"type":"hello","v":1}`. Em uma reconexão, inclua `resume` com o último token recebido. O servidor devolve:
+
+```json
+{"type":"welcome","v":1,"id":"<uuid>","resume":"<token>","resumed":false,"graceMs":45000}
+```
+
+O token é aleatório, privado e válido apenas enquanto a sessão em memória existir. Mantenha-o no processo do cliente e evite registrá-lo em logs. Se `resumed` for falso, o cliente passa a usar a nova identidade efêmera. Versões incompatíveis recebem `error/version`.
+
+A identidade visual usada em `create` e `join` é `character: {"name":"<nome>","level":42}`. No APK vem do slot selecionado no Save Reader. O nome tem até 48 unidades UTF-16 e o nível é um inteiro de 1 a 999. O nome e o nível são metadados declarados pelo cliente, exibidos aos membros da sala. O diretório recebe somente os metadados públicos da sala. O arquivo SL2, caminho, número do slot e demais atributos ficam no dispositivo.
+
+## Comandos
+
+Após `welcome`, cada comando inclui `type` e um `req` inteiro positivo de até 2.147.483.647. A resposta é `{"type":"ok","req":1}` ou `{"type":"error","req":1,"code":"password"}`. Atualizações de sessão podem chegar antes do ACK. `ok` de `join` indica admissão na sala. O cliente confirma o canal P2P separadamente.
+
+| `type` | Campos | Regra |
+| --- | --- | --- |
+| `create` | `name`, `password`, `limit`, `difficulty`, `allowInvasion`, `character` | Nome público de 1–48 unidades UTF-16. Senha de 4–64 unidades, com espaços significativos. Limite de 2–6 jogadores incluindo o host. Dificuldade `normal`, `hard` ou `very_hard`. |
+| `join` | `room`, `role`, `character`, `password` para aliados | `role` é `ally` ou `invader`. Aliados precisam da senha. Invasores entram sem `password` quando o host habilita invasões, existe uma vaga na sala e o único slot de invasão está livre. |
+| `leave` | — | Saída de um convidado libera a vaga. Saída do host fecha a sala para todos. |
+| `signal` | `to`, `link`, `kind`, `sdp` | Um `offer` originado pelo host seguido de um `answer` do convidado, dentro da geração atual do par. |
+| `retry` | `to`, `link` | Reinicia o par em uma nova geração. A geração atual precisa ter pelo menos cinco segundos. |
+| `keepalive` | — | O APK envia a cada 30 segundos enquanto conectado. O servidor também verifica conexões com ping/pong de WebSocket. |
+
+Os erros de comando são `invalid`, `busy`, `already_in_room`, `room_unavailable`, `room_full`, `password`, `invasion_unavailable`, `rate_limited`, `stale_link` e `invalid_signal`. Strings de exibição e senhas rejeitam caracteres de controle, formatação invisível e surrogates não pareados.
+
+## Eventos do servidor
+
+- `rooms` inclui `rooms: [{id, name, limit, difficulty, allowInvasion, count, invasionOpen}]`. O servidor envia um snapshot ao conectar e agrupa mudanças próximas numa nova publicação. Uma sala com host desconectado fica oculta do diretório. Vagas de membros desconectados permanecem reservadas até o fim da janela de reconexão.
+- `session` inclui `room`, `self`, `members` e `ice`. Cada membro inclui `id`, `role` (`host`, `ally` ou `invader`), `character` e `online`. A geração `link` é visível somente na linha do outro lado de cada par host/convidado. `ice` é uma lista de objetos com `urls` e, para TURN, `username` e `credential`. Fora de uma sala, o evento tem `room: null` e pode informar `reason: "left"` ou `"room_closed"`.
+- `signal` repassa `from`, `link`, `kind` e `sdp` somente ao outro lado do par. A geração muda no retry, na reconexão do host ou na reconexão daquele convidado. O cliente descarta sinalização de gerações antigas.
+
+## WebRTC
+
+O host cria o DataChannel confiável `dsr-foundation-v1`. Cada lado envia sua descrição SDP após coletar ICE, com prazo de 10 segundos para a coleta. Os candidatos seguem incorporados à descrição. O servidor aceita uma única seção de mídia `m=application … UDP/DTLS/SCTP webrtc-datachannel`, até 40 candidatos e SDP de até 20.000 unidades UTF-16.
+
+Cada lado envia uma mensagem binária com os bytes ASCII de `dsr-foundation-v1` quando o canal abre. O APK sinaliza **P2P conectado** quando o ICE estiver conectado e o canal tiver confirmado a mensagem do outro lado. O prazo de negociação é de 40 segundos. Uma interrupção de ICE após a conexão tem 12 segundos para se recuperar. O APK tenta refazer o par automaticamente após falha e também permite nova tentativa manual.
+
+ICE tenta um caminho direto entre os dispositivos. Se houver TURN externo configurado, uma rede restritiva pode usar esse relay. Candidatos ICE e endereços de rede necessários à negociação são compartilhados entre os participantes do par. A dificuldade e os papéis são metadados da sala nesta fase.
+
+## Reconexão, limites e verificação
+
+A janela no servidor é de 45 segundos a partir da detecção da desconexão do WebSocket. O cliente tenta reconectar com atraso crescente e aleatório. Ao retomar com o token, recebe o estado atual e renegocia seus canais com uma geração nova. Se o host expirar, todo o grupo recebe `room_closed`. Dificuldades e vagas pertencem somente à sala em memória. O servidor limita o tamanho dos frames, volume de mensagens, salas, conexões por IP, tentativas de senha e filas de saída. A senha trafega em WSS e é guardada no processo como digest com chave efêmera. Ative WSS em produção.
+
+Rode `npm test` para validar o diretório, capacidade, senhas, invasão, encaminhamento restrito, fases da negociação, retomada, expiração e configuração TURN. Em dois APKs com saves válidos, abra **Multiplayer**, crie a sala no primeiro, entre no segundo e confira **P2P conectado** nos dois. Troque o segundo aparelho de rede e confira a retomada. Teste Wi-Fi e rede móvel para verificar se o par precisa de TURN.

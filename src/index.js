@@ -1,0 +1,120 @@
+import { createServer } from 'node:http';
+import { isIP } from 'node:net';
+import { pathToFileURL } from 'node:url';
+import { WebSocket, WebSocketServer } from 'ws';
+import { iceConfiguration } from './ice.js';
+import { Lobby } from './lobby.js';
+
+const WS_PATH = '/v1/lobby';
+const MAX_PAYLOAD = 32 * 1024;
+const RATE_PER_SECOND = 10;
+const RATE_BURST = 25;
+
+export function createSignalingServer({ env = process.env, graceMs, heartbeatMs = 15000 } = {}) {
+  const iceServers = iceConfiguration(env);
+  const clients = new Set();
+  const byIp = new Map();
+  let pendingBroadcast;
+  const lobby = new Lobby({ graceMs, iceServers, publish: () => {
+    if (pendingBroadcast) return;
+    pendingBroadcast = setTimeout(() => {
+      pendingBroadcast = undefined;
+      const frame = JSON.stringify({ type: 'rooms', rooms: lobby.directory() });
+      for (const client of clients) {
+        if (client.player?.client === client) client.sendFrame(frame);
+      }
+    }, 75);
+    pendingBroadcast.unref();
+  } });
+
+  const server = createServer({ requestTimeout: 10000, headersTimeout: 10000 }, (req, res) => {
+    const healthy = req.url === '/healthz' && req.method === 'GET';
+    res.writeHead(healthy ? 200 : 404, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+    res.end(healthy ? '{"status":"ok","protocol":1}' : '{"error":"not_found"}');
+  });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_PAYLOAD, perMessageDeflate: false });
+  server.on('upgrade', (req, socket, head) => {
+    const fail = (status, label) => socket.end(`HTTP/1.1 ${status} ${label}\r\nConnection: close\r\n\r\n`);
+    if (req.url !== WS_PATH) return fail(404, 'Not Found');
+    // Native clients have no Origin. Prevent ordinary webpages from using a visitor as a lobby client.
+    if (req.headers.origin) return fail(403, 'Forbidden');
+    const forwarded = env.RENDER === 'true' && typeof req.headers['x-forwarded-for'] === 'string'
+      ? req.headers['x-forwarded-for'].split(',').at(-1).trim() : '';
+    const ip = isIP(forwarded) ? forwarded : req.socket.remoteAddress;
+    if (clients.size >= 600 || (byIp.get(ip) ?? 0) >= 24) return fail(429, 'Too Many Requests');
+    wss.handleUpgrade(req, socket, head, ws => wss.emit('connection', ws, ip));
+  });
+
+  wss.on('connection', (ws, ip) => {
+    const helloTimer = setTimeout(() => ws.close(1008, 'hello required'), 5000);
+    helloTimer.unref();
+    const client = {
+      ws, ip, alive: true, tokens: RATE_BURST, last: Date.now(),
+      send(message) { this.sendFrame(JSON.stringify(message)); },
+      sendFrame(frame) {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        if (ws.bufferedAmount > 128 * 1024) return ws.terminate();
+        ws.send(frame);
+      },
+      close(code) { ws.close(code); },
+    };
+    clients.add(client);
+    byIp.set(ip, (byIp.get(ip) ?? 0) + 1);
+    ws.on('pong', () => { client.alive = true; });
+    ws.on('close', () => {
+      clearTimeout(helloTimer);
+      const remaining = byIp.get(ip) - 1;
+      if (remaining > 0) byIp.set(ip, remaining);
+      else byIp.delete(ip);
+      clients.delete(client);
+      lobby.disconnect(client);
+    });
+    ws.on('error', () => ws.terminate());
+    ws.on('message', (raw, binary) => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      const now = Date.now();
+      client.tokens = Math.min(RATE_BURST, client.tokens + (now - client.last) * RATE_PER_SECOND / 1000);
+      client.last = now;
+      if (client.tokens < 1) return ws.close(1008, 'message rate');
+      client.tokens--;
+      if (binary) return ws.close(1003);
+      let message;
+      try { message = JSON.parse(raw.toString()); } catch { return ws.close(1007); }
+      if (!message || typeof message !== 'object' || Array.isArray(message)) return ws.close(1007);
+      if (!client.player) {
+        if (message.type !== 'hello') return ws.close(1008, 'hello required');
+        clearTimeout(helloTimer);
+        lobby.hello(client, message);
+      } else {
+        lobby.receive(client, message);
+      }
+    });
+  });
+
+  const heartbeat = setInterval(() => {
+    for (const client of clients) {
+      if (!client.alive) { client.ws.terminate(); continue; }
+      client.alive = false;
+      if (client.ws.readyState === WebSocket.OPEN) client.ws.ping();
+    }
+  }, heartbeatMs);
+  heartbeat.unref();
+  server.on('close', () => {
+    clearTimeout(pendingBroadcast);
+    clearInterval(heartbeat);
+    lobby.close();
+  });
+
+  return { server, stop(callback) {
+    for (const client of clients) client.ws.terminate();
+    wss.close();
+    server.close(callback);
+  } };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const app = createSignalingServer();
+  const port = Number(process.env.PORT ?? 10000);
+  app.server.listen(port, '0.0.0.0', () => console.log(`Signaling listening on port ${port}`));
+  for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => app.stop());
+}
