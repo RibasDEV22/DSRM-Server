@@ -1,5 +1,7 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 
+import { Communication, communicationPreferences, COMMUNICATION_VERSION } from './communication.js';
+
 export const VERSION = 1;
 const difficulties = new Set(['normal', 'hard', 'very_hard']);
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -38,10 +40,12 @@ export class Lobby {
     clearTimeout(player.expiration);
     const replaced = player.client;
     player.client = client;
+    player.communication = communicationPreferences(message.communication);
     client.player = player;
     replaced?.close(1000);
     client.send({ type: 'welcome', v: VERSION, id: player.id, resume: player.token,
-      resumed: Boolean(previous), graceMs: this.graceMs });
+      resumed: Boolean(previous), graceMs: this.graceMs,
+      communication: player.communication ? COMMUNICATION_VERSION : undefined });
     client.send({ type: 'rooms', rooms: this.directory() });
     if (player.room) {
       const room = player.room;
@@ -93,6 +97,13 @@ export class Lobby {
       case 'keepalive': break;
       case 'signal': error = this.#signal(player, message); break;
       case 'retry': error = this.#retry(player, message); break;
+      case 'comm_preferences': error = this.#communicationPreferences(player, message); break;
+      case 'comm_signal': error = player.room ? player.room.communication.signal(player, message) : 'stale_link'; break;
+      case 'comm_retry': {
+        error = player.room ? player.room.communication.retry(player, message) : 'stale_link';
+        if (!error) this.#sessions(player.room);
+        break;
+      }
       default: error = 'invalid';
     }
     client.send(error ? { type: 'error', req, code: error } : { type: 'ok', req });
@@ -128,7 +139,7 @@ export class Lobby {
     const id = randomUUID();
     const room = { id, name: message.name.trim(), password: this.#password(id, message.password),
       host: player, limit: message.limit, difficulty: message.difficulty, allowInvasion: message.allowInvasion,
-      members: new Set([player]), links: new Map() };
+      members: new Set([player]), links: new Map(), communication: new Communication() };
     Object.assign(player, { room, character, role: 'host' });
     this.rooms.set(id, room);
     this.#update(room);
@@ -180,6 +191,13 @@ export class Lobby {
     const guest = player === room.host ? target : player;
     const link = room.links.get(guest);
     return link?.id === message.link ? { target, guest, link } : null;
+  }
+
+  #communicationPreferences(player, message) {
+    const preferences = communicationPreferences(message.preferences);
+    if (!player.communication || !preferences) return 'invalid';
+    player.communication = preferences;
+    if (player.room) this.#sessions(player.room);
   }
 
   #signal(player, message) {
@@ -235,6 +253,7 @@ export class Lobby {
   }
 
   #sessions(room) {
+    room.communication.update(room);
     const summary = this.#summary(room);
     for (const player of room.members) {
       if (!player.client) continue;
@@ -244,7 +263,8 @@ export class Lobby {
         else if (member === room.host) link = room.links.get(player)?.id;
         return { id: member.id, role: member.role, character: member.character, online: Boolean(member.client), link };
       });
-      player.client.send({ type: 'session', room: summary, self: player.id, members, ice: this.iceServers(player.id) });
+      player.client.send({ type: 'session', room: summary, self: player.id, members, ice: this.iceServers(player.id),
+        communication: room.communication.snapshot(player) });
     }
   }
 

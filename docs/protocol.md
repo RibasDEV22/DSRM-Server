@@ -48,3 +48,27 @@ ICE tenta um caminho direto entre os dispositivos. Se houver TURN externo config
 A janela no servidor é de 45 segundos a partir da detecção da desconexão do WebSocket. O cliente tenta reconectar com atraso crescente e aleatório. Ao retomar com o token, recebe o estado atual e renegocia seus canais com uma geração nova. Se o host expirar, todo o grupo recebe `room_closed`. Dificuldades e vagas pertencem somente à sala em memória. O servidor limita o tamanho dos frames, volume de mensagens, salas, conexões por IP, tentativas de senha e filas de saída. A senha trafega em WSS e é guardada no processo como digest com chave efêmera. Ative WSS em produção.
 
 Rode `npm test` para validar o diretório, capacidade, senhas, invasão, encaminhamento restrito, fases da negociação, retomada, expiração e configuração TURN. Em dois APKs com saves válidos, abra **Multiplayer**, crie a sala no primeiro, entre no segundo e confira **P2P conectado** nos dois. Troque o segundo aparelho de rede e confira a retomada. Teste Wi-Fi e rede móvel para verificar se o par precisa de TURN.
+
+## Phase 2 — Communication
+
+Clientes que oferecem texto e voz incluem `"communication":{"v":1,"coopOnInvasion":false,"invadersOnly":false}`
+no `hello`. O servidor anuncia `"communication":1` no `welcome` para confirmar a extensão. Clientes
+Foundation continuam usando os mesmos comandos e links de jogo.
+
+Em cada `session` de um cliente compatível dentro da sala, `communication` contém `channel`
+(`world`, `coop` ou `invaders`) e `links: [{id, link, offerer}]`. Cada link liga diretamente dois
+jogadores online do mesmo canal. Host e aliados com `coopOnInvasion` passam para `coop` enquanto
+houver invasor na sala, inclusive durante a janela de reconexão dele. Um invasor com
+`invadersOnly` usa `invaders`. As demais combinações usam `world`.
+
+| Comando | Campos | Regra |
+| --- | --- | --- |
+| `comm_preferences` | `preferences` | Mesmo objeto oferecido no `hello`. Se estiver em sala, o cliente recebe o novo snapshot antes do ACK. |
+| `comm_signal` | `to`, `link`, `kind`, `sdp` | Um offer do lado marcado como `offerer` e um answer do outro lado. O servidor repassa com `from` no lugar de `to`. Aceita somente DataChannel e áudio WebRTC. |
+| `comm_retry` | `to`, `link` | Renova o link de comunicação após pelo menos cinco segundos. |
+
+A mudança de canal ou de conexão de um participante revoga a geração anterior. O APK fecha os
+pares revogados e abre os novos pares do snapshot. Texto UTF-8 (até 400 unidades UTF-16) segue
+pelo DataChannel confiável `dsr-communication-v1`. O mesmo canal negocia a participação opt-in
+na voz. O áudio mono segue por WebRTC com supressão de ruído. Mensagens e áudio trafegam entre
+os aparelhos. O lobby mantém em memória apenas preferências, canais e sinalização.

@@ -23,7 +23,7 @@ async function fixture(t, options = {}) {
   });
   return {
     http: `http://${endpoint}`,
-    async open(resume, version = 1) {
+    async open(resume, version = 1, communication) {
       const socket = new WebSocket(`ws://${endpoint}/v1/lobby`);
       sockets.push(socket);
       const queue = [];
@@ -31,7 +31,7 @@ async function fixture(t, options = {}) {
       await once(socket, 'open');
       let req = 0;
       const send = message => socket.send(JSON.stringify(message));
-      send({ type: 'hello', v: version, resume });
+      send({ type: 'hello', v: version, resume, communication });
       return {
         socket,
         send,
@@ -188,4 +188,74 @@ test('TURN configuration pairs the external relay with per-player expiring crede
   assert.match(first.username, /^\d+:first$/);
   assert.ok(Number(first.username.split(':')[0]) > Date.now() / 1000);
   assert.notEqual(first.credential, second.credential);
+});
+
+test('communication isolates channels, renews links and keeps Foundation compatible', async t => {
+  const { open } = await fixture(t);
+  const modern = { v: 1, coopOnInvasion: false, invadersOnly: false };
+  const coop = { ...modern, coopOnInvasion: true };
+  const privateInvader = { ...modern, invadersOnly: true };
+  const host = await open(undefined, 1, modern);
+  const firstAlly = await open(undefined, 1, coop);
+  const secondAlly = await open(undefined, 1, coop);
+  const invader = await open(undefined, 1, privateInvader);
+  const legacy = await open();
+  const owner = await host.receive('welcome');
+  const first = await firstAlly.receive('welcome');
+  const second = await secondAlly.receive('welcome');
+  const enemy = await invader.receive('welcome');
+  assert.equal(owner.communication, 1);
+  assert.equal((await legacy.receive('welcome')).communication, undefined);
+
+  await host.command('create', { ...configuration, limit: 6 });
+  const { room } = await host.receive('session', msg => msg.room);
+  for (const ally of [firstAlly, secondAlly, legacy]) {
+    await ally.command('join', { room: room.id, character: identity, role: 'ally', password: 'embers' });
+  }
+  const world = (await firstAlly.receive('session', m => m.members?.length === 4)).communication;
+  const original = world.links.find(link => link.id === second.id);
+  assert.equal(world.channel, 'world');
+  assert.deepEqual(world.links.map(link => link.id).sort(), [owner.id, second.id].sort());
+  assert.equal((await legacy.receive('session', msg => msg.room)).communication, undefined);
+
+  await invader.command('join', { room: room.id, character: identity, role: 'invader' });
+  const isolated = await invader.receive('session', msg => msg.room);
+  assert.deepEqual(isolated.communication, { channel: 'invaders', links: [] });
+  const switched = await firstAlly.receive('session', m => m.communication?.channel === 'coop');
+  assert.equal(switched.communication.links.length, 1);
+  const [coopLink] = switched.communication.links;
+  assert.equal(coopLink.id, second.id);
+  assert.notEqual(coopLink.link, original.link);
+  assert.equal(coopLink.offerer, true);
+  assert.deepEqual((await secondAlly.receive('session', m => m.communication?.channel === 'coop')).communication.links,
+    [{ id: first.id, link: coopLink.link, offerer: false }]);
+
+  const audioSdp = sdp + 'm=audio 9 UDP/TLS/RTP/SAVPF 111 0\r\n';
+  const offer = { to: second.id, link: coopLink.link, kind: 'offer', sdp: audioSdp };
+  await firstAlly.command('comm_signal', { ...offer, link: original.link }, 'stale_link');
+  await invader.command('comm_signal', offer, 'stale_link');
+  await firstAlly.command('comm_signal', { ...offer, sdp }, 'invalid_signal');
+  await firstAlly.command('comm_signal', { ...offer, sdp: audioSdp + 'm=video 9 UDP/TLS/RTP/SAVPF 96\r\n' },
+    'invalid_signal');
+  await firstAlly.command('comm_signal', offer);
+  assert.deepEqual(await secondAlly.receive('comm_signal'), { type: 'comm_signal', from: first.id,
+    link: coopLink.link, kind: 'offer', sdp: audioSdp });
+  await secondAlly.command('comm_signal', { to: first.id, link: coopLink.link, kind: 'answer', sdp: audioSdp });
+  assert.equal((await firstAlly.receive('comm_signal')).kind, 'answer');
+
+  await invader.command('comm_preferences', { preferences: modern });
+  const publicInvader = (await invader.receive('session', m => m.communication?.channel === 'world')).communication;
+  assert.deepEqual(publicInvader.links.map(link => link.id), [owner.id]);
+  const invaderLink = publicInvader.links[0].link;
+  invader.socket.terminate();
+  const offline = await host.receive('session', m => m.members?.some(x => x.id === enemy.id && !x.online));
+  assert.equal(offline.communication.links.length, 0);
+  const resumed = await open(enemy.resume, 1, modern);
+  assert.equal((await resumed.receive('welcome')).resumed, true);
+  const resumedLink = (await resumed.receive('session', m => m.room)).communication.links[0].link;
+  assert.notEqual(resumedLink, invaderLink);
+  await resumed.command('leave');
+  const restored = await firstAlly.receive('session', m => m.communication?.channel === 'world' && m.members?.length === 4
+    && !m.members.some(x => x.id === enemy.id) && m.communication.links.some(link => link.id === second.id && link.link !== original.link));
+  assert(restored.communication.links.some(link => link.id === owner.id));
 });
