@@ -292,3 +292,39 @@ test('negotiated late ICE is scoped to the admitted pair and current SDP generat
   await host.command('signal',{...ice,to:legacy.id,link:legacy.link},'invalid_signal');
   await old.command('signal',{...ice,to:guest.id},'stale_link');
 });
+
+
+test('global presence follows live identities, admitted roles and reconnections', async t => {
+  const { open } = await fixture(t, { graceMs: 2000 });
+  const observer = await open();
+  const counts = (online, normal, invaders) => observer.receive('presence',
+    m => m.online === online && m.normal === normal && m.invaders === invaders);
+  await counts(1, 1, 0);
+  const host = await open();
+  await counts(2, 2, 0);
+  const ally = await open();
+  const invader = await open();
+  const identityToken = (await invader.receive('welcome')).resume;
+  await counts(4, 4, 0);
+  await host.command('create', configuration);
+  const { room } = await host.receive('session', m => m.room);
+  await ally.command('join', { room: room.id, character: identity, role: 'ally', password: 'embers' });
+  await invader.command('join', { room: room.id, character: identity, role: 'invader' });
+  await counts(4, 3, 1);
+  invader.socket.terminate();
+  await counts(3, 3, 0);
+  const resumed = await open(identityToken);
+  assert.equal((await resumed.receive('welcome')).resumed, true);
+  await counts(4, 3, 1);
+  const replacement = await open(identityToken);
+  assert.equal((await replacement.receive('welcome')).resumed, true);
+  assert.deepEqual(await replacement.receive('presence'), { type: 'presence', online: 4, normal: 3, invaders: 1 });
+  await replacement.command('leave');
+  await counts(4, 4, 0);
+  await replacement.command('join', { room: room.id, character: identity, role: 'invader' });
+  await counts(4, 3, 1);
+  await host.command('leave');
+  await counts(4, 4, 0);
+  ally.socket.terminate();
+  await counts(3, 3, 0);
+});

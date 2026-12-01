@@ -72,3 +72,7 @@ pares revogados e abre os novos pares do snapshot. Texto UTF-8 (até 400 unidade
 pelo DataChannel confiável `dsr-communication-v1`. O mesmo canal negocia a participação opt-in
 na voz. O áudio mono segue por WebRTC com supressão de ruído. Mensagens e áudio trafegam entre
 os aparelhos. O lobby mantém em memória apenas preferências, canais e sinalização.
+
+### Global presence (optional server event, protocol v1)
+
+After `welcome`, the server sends `{"type":"presence","online":12,"normal":9,"invaders":3}` and broadcasts changes (coalesced over 75 ms). Counts are global across rooms and the lobby: normal includes hosts, allies and connected lobby visitors; invaders are admitted players with the invader role. Only currently connected player identities count; resume-token socket replacement never adds a second player, and disconnected identities held during reconnect grace are excluded. No client requests or polling are required. Clients without support may ignore this event; clients on older servers should display unavailable until a presence event arrives.

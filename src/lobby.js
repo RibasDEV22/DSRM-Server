@@ -15,8 +15,8 @@ export class Lobby {
   #passwordKey = randomBytes(32);
   #passwordLimits = new Map();
 
-  constructor({ iceServers, publish, graceMs = 45000, roomLimit = 100, playerLimit = 600 }) {
-    Object.assign(this, { iceServers, publish, graceMs, roomLimit, playerLimit });
+  constructor({ iceServers, publish, publishPresence = () => {}, graceMs = 45000, roomLimit = 100, playerLimit = 600 }) {
+    Object.assign(this, { iceServers, publish, publishPresence, graceMs, roomLimit, playerLimit });
   }
 
   hello(client, message) {
@@ -48,6 +48,7 @@ export class Lobby {
       resumed: Boolean(previous), graceMs: this.graceMs,
       communication: player.communication ? COMMUNICATION_VERSION : undefined });
     client.send({ type: 'rooms', rooms: this.directory() });
+    client.send(this.presence());
     if (player.room) {
       const room = player.room;
       const guests = player === room.host ? [...room.links.keys()] : [player];
@@ -55,6 +56,7 @@ export class Lobby {
       this.#update(room);
     } else {
       client.send({ type: 'session', room: null });
+      this.publishPresence();
     }
   }
 
@@ -64,6 +66,7 @@ export class Lobby {
     player.client = null;
     if (!player.room) {
       this.players.delete(player.token);
+      this.publishPresence();
       return;
     }
     player.expiration = setTimeout(() => {
@@ -79,6 +82,16 @@ export class Lobby {
     this.players.clear();
     this.rooms.clear();
     this.#passwordLimits.clear();
+  }
+
+  presence() {
+    let normal = 0, invaders = 0;
+    for (const player of this.players.values()) {
+      if (!player.client) continue;
+      if (player.room && player.role === 'invader') invaders++;
+      else normal++;
+    }
+    return { type: 'presence', online: normal + invaders, normal, invaders };
   }
 
   directory() {
@@ -250,6 +263,7 @@ export class Lobby {
       this.rooms.delete(room.id);
       for (const member of room.members) this.#detach(member, 'room_closed');
       this.publish();
+      this.publishPresence();
     } else {
       room.members.delete(player);
       room.links.delete(player);
@@ -290,5 +304,6 @@ export class Lobby {
   #update(room) {
     this.#sessions(room);
     this.publish();
+    this.publishPresence();
   }
 }

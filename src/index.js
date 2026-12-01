@@ -14,8 +14,22 @@ export function createSignalingServer({ env = process.env, graceMs, heartbeatMs 
   const iceServers = iceConfiguration(env);
   const clients = new Set();
   const byIp = new Map();
-  let pendingBroadcast;
-  const lobby = new Lobby({ graceMs, iceServers, publish: () => {
+  let pendingBroadcast, pendingPresence;
+  let lastPresence;
+  const publishPresence = () => {
+    if (pendingPresence) return;
+    pendingPresence = setTimeout(() => {
+      pendingPresence = undefined;
+      const frame = JSON.stringify(lobby.presence());
+      if (frame === lastPresence) return;
+      lastPresence = frame;
+      for (const client of clients) {
+        if (client.player?.client === client) client.sendFrame(frame);
+      }
+    }, 75);
+    pendingPresence.unref();
+  };
+  const lobby = new Lobby({ graceMs, iceServers, publishPresence, publish: () => {
     if (pendingBroadcast) return;
     pendingBroadcast = setTimeout(() => {
       pendingBroadcast = undefined;
@@ -101,6 +115,7 @@ export function createSignalingServer({ env = process.env, graceMs, heartbeatMs 
   heartbeat.unref();
   server.on('close', () => {
     clearTimeout(pendingBroadcast);
+    clearTimeout(pendingPresence);
     clearInterval(heartbeat);
     lobby.close();
   });
