@@ -23,7 +23,7 @@ async function fixture(t, options = {}) {
   });
   return {
     http: `http://${endpoint}`,
-    async open(resume, version = 1, communication) {
+    async open(resume, version = 1, communication, trickleIce = false) {
       const socket = new WebSocket(`ws://${endpoint}/v1/lobby`);
       sockets.push(socket);
       const queue = [];
@@ -31,7 +31,7 @@ async function fixture(t, options = {}) {
       await once(socket, 'open');
       let req = 0;
       const send = message => socket.send(JSON.stringify(message));
-      send({ type: 'hello', v: version, resume, communication });
+      send({ type: 'hello', v: version, resume, communication, trickleIce });
       return {
         socket,
         send,
@@ -258,4 +258,37 @@ test('communication isolates channels, renews links and keeps Foundation compati
   const restored = await firstAlly.receive('session', m => m.communication?.channel === 'world' && m.members?.length === 4
     && !m.members.some(x => x.id === enemy.id) && m.communication.links.some(link => link.id === second.id && link.link !== original.link));
   assert(restored.communication.links.some(link => link.id === owner.id));
+});
+
+
+test('negotiated late ICE is scoped to the admitted pair and current SDP generation', async t => {
+  const {open}=await fixture(t);
+  const host=await open(undefined,1,undefined,true);
+  const ally=await open(undefined,1,undefined,true);
+  const old=await open();
+  await host.command('create',configuration);
+  const created=await host.receive('session',m=>m.room);
+  await ally.command('join',{room:created.room.id,character:identity,role:'ally',password:'embers'});
+  await old.command('join',{room:created.room.id,character:identity,role:'invader'});
+  const roster=await host.receive('session',m=>m.members?.length===3);
+  const [owner,guest,legacy]=roster.members;
+  assert.equal(guest.trickleIce,true);
+  assert.equal(legacy.trickleIce,undefined);
+  const batch=JSON.stringify([{mid:'0',line:0,sdp:'candidate:1 1 UDP 2122260223 192.0.2.10 5000 typ host'}]);
+  const offer={to:guest.id,link:guest.link,kind:'offer',sdp};
+  const answer={to:owner.id,link:guest.link,kind:'answer',sdp};
+  const ice={...offer,kind:'ice',sdp:batch};
+  await host.command('signal',ice,'invalid_signal');
+  await host.command('signal',offer);
+  await ally.receive('signal',m=>m.kind==='offer');
+  await host.command('signal',ice);
+  assert.equal((await ally.receive('signal',m=>m.kind==='ice')).sdp,batch);
+  await ally.command('signal',{...answer,kind:'ice',sdp:batch},'invalid_signal');
+  await ally.command('signal',answer);
+  await host.receive('signal',m=>m.kind==='answer');
+  await ally.command('signal',{...answer,kind:'ice',sdp:batch});
+  await host.receive('signal',m=>m.kind==='ice');
+  await host.command('signal',{...ice,sdp:'[]'},'invalid_signal');
+  await host.command('signal',{...ice,to:legacy.id,link:legacy.link},'invalid_signal');
+  await old.command('signal',{...ice,to:guest.id},'stale_link');
 });

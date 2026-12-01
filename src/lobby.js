@@ -41,6 +41,7 @@ export class Lobby {
     const replaced = player.client;
     player.client = client;
     player.communication = communicationPreferences(message.communication);
+    player.trickleIce = message.trickleIce === true;
     client.player = player;
     replaced?.close(1000);
     client.send({ type: 'welcome', v: VERSION, id: player.id, resume: player.token,
@@ -204,6 +205,23 @@ export class Lobby {
     const pair = this.#pair(player, message);
     if (!pair) return 'stale_link';
     const expected = player.role === 'host' ? 'offer' : 'answer';
+    // Optional and negotiated per pair; older clients still use complete SDP.
+    if (message.kind === 'ice') {
+      if (!player.trickleIce || !pair.target.trickleIce || pair.link.stage === 'offer' ||
+          (expected === 'answer' && pair.link.stage !== 'complete') ||
+          typeof message.sdp !== 'string' || message.sdp.length > 12000) return 'invalid_signal';
+      let candidates;
+      try { candidates = JSON.parse(message.sdp); } catch { return 'invalid_signal'; }
+      const countKey = expected === 'offer' ? 'hostIce' : 'guestIce';
+      if (!Array.isArray(candidates) || candidates.length < 1 || candidates.length > 10 ||
+          (pair.link[countKey] ?? 0) + candidates.length > 40 ||
+          candidates.some(c => !isObject(c) || typeof c.mid !== 'string' || c.mid.length > 64 ||
+            /[\r\n\x00]/.test(c.mid) || !integerIn(c.line,0,0) || typeof c.sdp !== 'string' ||
+            c.sdp.length > 1024 || !c.sdp.startsWith('candidate:') || /[\r\n\x00]/.test(c.sdp))) return 'invalid_signal';
+      pair.link[countKey] = (pair.link[countKey] ?? 0) + candidates.length;
+      pair.target.client.send({type:'signal',from:player.id,link:pair.link.id,kind:'ice',sdp:JSON.stringify(candidates.map(({mid,line,sdp})=>({mid,line,sdp})))});
+      return;
+    }
     if (message.kind !== expected || pair.link.stage !== expected || typeof message.sdp !== 'string'
         || message.sdp.length > 20000 || !message.sdp.startsWith('v=0\r\n')) return 'invalid_signal';
     const lines = message.sdp.split('\r\n');
@@ -261,7 +279,8 @@ export class Lobby {
         let link;
         if (player === room.host) link = room.links.get(member)?.id;
         else if (member === room.host) link = room.links.get(player)?.id;
-        return { id: member.id, role: member.role, character: member.character, online: Boolean(member.client), link };
+        return { id: member.id, role: member.role, character: member.character, online: Boolean(member.client), link,
+          ...(link && player.trickleIce && member.trickleIce ? { trickleIce: true } : {}) };
       });
       player.client.send({ type: 'session', room: summary, self: player.id, members, ice: this.iceServers(player.id),
         communication: room.communication.snapshot(player) });
