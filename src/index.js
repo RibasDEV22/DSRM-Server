@@ -4,6 +4,7 @@ import { pathToFileURL } from 'node:url';
 import { WebSocket, WebSocketServer } from 'ws';
 import { iceConfiguration } from './ice.js';
 import { Lobby } from './lobby.js';
+import { cloudflareTurn, developerAccess } from './global-connectivity.js';
 
 const WS_PATH = '/v1/lobby';
 const MAX_PAYLOAD = 32 * 1024;
@@ -11,7 +12,9 @@ const RATE_PER_SECOND = 10;
 const RATE_BURST = 25;
 
 export function createSignalingServer({ env = process.env, graceMs, heartbeatMs = 15000 } = {}) {
-  const iceServers = iceConfiguration(env);
+  const localIce = iceConfiguration(env);
+  const prepareTurn = cloudflareTurn(env);
+  const iceServers = (id, client) => [...localIce(id), ...(client.turnUntil > Date.now() ? client.turn : [])];
   const clients = new Set();
   const byIp = new Map();
   let pendingBroadcast, pendingPresence;
@@ -29,7 +32,7 @@ export function createSignalingServer({ env = process.env, graceMs, heartbeatMs 
     }, 75);
     pendingPresence.unref();
   };
-  const lobby = new Lobby({ graceMs, iceServers, publishPresence, publish: () => {
+  const lobby = new Lobby({ graceMs, iceServers, authorizeDeveloper: developerAccess(env), publishPresence, publish: () => {
     if (pendingBroadcast) return;
     pendingBroadcast = setTimeout(() => {
       pendingBroadcast = undefined;
@@ -84,7 +87,7 @@ export function createSignalingServer({ env = process.env, graceMs, heartbeatMs 
       lobby.disconnect(client);
     });
     ws.on('error', () => ws.terminate());
-    ws.on('message', (raw, binary) => {
+    ws.on('message', async (raw, binary) => {
       if (ws.readyState !== WebSocket.OPEN) return;
       const now = Date.now();
       client.tokens = Math.min(RATE_BURST, client.tokens + (now - client.last) * RATE_PER_SECOND / 1000);
@@ -97,10 +100,18 @@ export function createSignalingServer({ env = process.env, graceMs, heartbeatMs 
       if (!message || typeof message !== 'object' || Array.isArray(message)) return ws.close(1007);
       if (!client.player) {
         if (message.type !== 'hello') return ws.close(1008, 'hello required');
+        if (client.helloPending) return;
+        client.helloPending = true;
         clearTimeout(helloTimer);
-        lobby.hello(client, message);
+        if (typeof message.resume === 'string' && lobby.players.has(message.resume)) await prepareTurn(client);
+        if (ws.readyState === WebSocket.OPEN) lobby.hello(client, message);
       } else {
-        lobby.receive(client, message);
+        if (['create', 'join', 'retry', 'comm_retry'].includes(message.type)) {
+          if (client.roomRequestPending) return client.send({ type: 'error', req: message.req, code: 'busy' });
+          client.roomRequestPending = true;
+          try { await prepareTurn(client); } finally { client.roomRequestPending = false; }
+        }
+        if (ws.readyState === WebSocket.OPEN) lobby.receive(client, message);
       }
     });
   });

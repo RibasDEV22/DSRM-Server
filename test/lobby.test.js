@@ -328,3 +328,19 @@ test('global presence follows live identities, admitted roles and reconnections'
   ally.socket.terminate();
   await counts(3, 3, 0);
 });
+
+
+test('global room options and connection-scoped developer access', async t => {
+  const { open } = await fixture(t, {env:{STUN_URLS:'',DEVLOPER_MODE_KEY:'test-key-12345678'}});
+  const host = await open();
+  await host.receive('welcome');
+  await host.command('developer_unlock',{code:'wrong'},'developer_denied');
+  assert.equal((await host.receive('developer_state')).authorized,false);
+  await host.command('developer_unlock',{code:'test-key-12345678'});
+  assert.equal((await host.receive('developer_state')).authorized,true);
+  await host.command('developer_lock');
+  assert.equal((await host.receive('developer_state')).authorized,false);
+  await host.command('create',{...configuration,country:'BR',transport:'auto'});
+  const session=await host.receive('session',m=>m.room?.country==='BR');
+  assert.equal(session.room.transport,'auto');
+});

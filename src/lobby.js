@@ -15,8 +15,8 @@ export class Lobby {
   #passwordKey = randomBytes(32);
   #passwordLimits = new Map();
 
-  constructor({ iceServers, publish, publishPresence = () => {}, graceMs = 45000, roomLimit = 100, playerLimit = 600 }) {
-    Object.assign(this, { iceServers, publish, publishPresence, graceMs, roomLimit, playerLimit });
+  constructor({ iceServers, authorizeDeveloper = () => false, publish, publishPresence = () => {}, graceMs = 45000, roomLimit = 100, playerLimit = 600 }) {
+    Object.assign(this, { iceServers, authorizeDeveloper, publish, publishPresence, graceMs, roomLimit, playerLimit });
   }
 
   hello(client, message) {
@@ -109,6 +109,15 @@ export class Lobby {
       case 'join': error = this.#join(player, message); break;
       case 'leave': this.#leave(player); break;
       case 'keepalive': break;
+      case 'developer_unlock': {
+        const allowed = this.authorizeDeveloper(client, message.code);
+        client.developerUntil = allowed ? Date.now() + 3600000 : 0;
+        client.send({ type: 'developer_state', authorized: allowed, ttl: allowed ? 3600 : 0 });
+        if (!allowed) error = 'developer_denied';
+        break;
+      }
+      case 'developer_lock': client.developerUntil = 0; client.send({ type: 'developer_state', authorized: false, ttl: 0 }); break;
+      case 'network_stats': error = this.#networkStats(player, message); break;
       case 'signal': error = this.#signal(player, message); break;
       case 'retry': error = this.#retry(player, message); break;
       case 'comm_preferences': error = this.#communicationPreferences(player, message); break;
@@ -126,8 +135,33 @@ export class Lobby {
   #summary(room) {
     return { id: room.id, name: room.name, limit: room.limit, difficulty: room.difficulty,
       allowInvasion: room.allowInvasion, count: room.members.size,
+      ...(room.country ? { country: room.country } : {}),
+      ...(room.transport ? { transport: room.transport } : {}),
+      ...(this.#roomPing(room) !== null ? { ping: this.#roomPing(room) } : {}),
       invasionOpen: room.allowInvasion && room.members.size < room.limit
         && ![...room.members].some(member => member.role === 'invader') };
+  }
+
+  #roomPing(room) {
+    const values = [...room.links.values()].filter(l => l.pingAt > Date.now() - 10000).map(l => l.ping);
+    return values.length ? Math.round(values.reduce((a,b) => a+b,0)/values.length) : null;
+  }
+
+  #networkStats(player, message) {
+    if (player !== player.room?.host || !Array.isArray(message.peers) || message.peers.length > 5) return 'invalid';
+    const room = player.room, now = Date.now();
+    if (now - (room.statsAt ?? 0) < 1500) return;
+    room.statsAt = now;
+    for (const row of message.peers) {
+      if (!isObject(row) || !integerIn(row.ping, 0, 10000) || !['direct','relay','unknown'].includes(row.route)) continue;
+      const guest = [...room.links.keys()].find(g => g.id === row.id && g.client);
+      const link = room.links.get(guest);
+      if (!link || link.id !== row.link) continue;
+      Object.assign(link, { ping: row.ping, route: row.route, pingAt: now });
+    }
+    const peers = [...room.links].filter(([g,l]) => g.client && l.pingAt > now - 10000).map(([g,l]) => ({ id:g.id,ping:l.ping,route:l.route }));
+    for (const member of room.members) member.client?.send({type:'network_stats',room:room.id,ping:this.#roomPing(room),peers});
+    if (now - (room.statsPublished ?? 0) > 5000) { room.statsPublished = now; this.publish(); }
   }
 
   #identity(value) {
@@ -150,9 +184,12 @@ export class Lobby {
         || !integerIn(message.limit, 2, 6) || !difficulties.has(message.difficulty)
         || typeof message.allowInvasion !== 'boolean') return 'invalid';
     if (this.rooms.size >= this.roomLimit) return 'busy';
+    if (message.country !== undefined && (typeof message.country !== 'string' || !/^(?:[A-Z]{2})?$/.test(message.country))) return 'invalid';
+    if (message.transport !== undefined && !['auto','relay','p2p'].includes(message.transport)) return 'invalid';
     const id = randomUUID();
     const room = { id, name: message.name.trim(), password: this.#password(id, message.password),
       host: player, limit: message.limit, difficulty: message.difficulty, allowInvasion: message.allowInvasion,
+      country: message.country || '', transport: message.transport || null,
       members: new Set([player]), links: new Map(), communication: new Communication() };
     Object.assign(player, { room, character, role: 'host' });
     this.rooms.set(id, room);
@@ -296,7 +333,7 @@ export class Lobby {
         return { id: member.id, role: member.role, character: member.character, online: Boolean(member.client), link,
           ...(link && player.trickleIce && member.trickleIce ? { trickleIce: true } : {}) };
       });
-      player.client.send({ type: 'session', room: summary, self: player.id, members, ice: this.iceServers(player.id),
+      player.client.send({ type: 'session', room: summary, self: player.id, members, ice: this.iceServers(player.id, player.client),
         communication: room.communication.snapshot(player) });
     }
   }
