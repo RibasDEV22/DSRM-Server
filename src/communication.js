@@ -49,8 +49,8 @@ export class Communication {
     if (!player.communication) return undefined;
     const links = [];
     for (const link of this.#links.values()) {
-      if (link.first === player) links.push({ id: link.second.id, link: link.id, offerer: true });
-      if (link.second === player) links.push({ id: link.first.id, link: link.id, offerer: false });
+      if (link.first === player) links.push({ id: link.second.id, link: link.id, offerer: true, ...(link.first.commTrickle && link.second.commTrickle ? { trickleIce:true } : {}) });
+      if (link.second === player) links.push({ id: link.first.id, link: link.id, offerer: false, ...(link.first.commTrickle && link.second.commTrickle ? { trickleIce:true } : {}) });
     }
     return { channel: this.#channels.get(player), links };
   }
@@ -69,6 +69,15 @@ export class Communication {
     if (!pair) return 'stale_link';
     const { link, target } = pair;
     const expected = player === link.first ? 'offer' : 'answer';
+    if (message.kind==='ice') {
+      if (!player.commTrickle || !target.commTrickle || link.stage==='offer' || (expected==='answer' && link.stage!=='complete') || typeof message.sdp!=='string' || message.sdp.length>12000) return 'invalid_signal';
+      let batch; try {batch=JSON.parse(message.sdp);} catch {return 'invalid_signal';}
+      const key=expected==='offer'?'firstIce':'secondIce';
+      if (!Array.isArray(batch) || batch.length<1 || batch.length>10 || (link[key]??0)+batch.length>80 || batch.some(c=>!c || typeof c.mid!=='string' || c.mid.length>64 || /[\r\n\x00]/.test(c.mid) || ![0,1].includes(c.line) || typeof c.sdp!=='string' || c.sdp.length>1024 || !c.sdp.startsWith('candidate:') || /[\r\n\x00]/.test(c.sdp))) return 'invalid_signal';
+      link[key]=(link[key]??0)+batch.length;
+      target.client.send({type:'comm_signal',from:player.id,link:link.id,kind:'ice',sdp:JSON.stringify(batch.map(({mid,line,sdp})=>({mid,line,sdp})))});
+      return;
+    }
     if (message.kind !== expected || link.stage !== expected || !validCommunicationSdp(message.sdp)) {
       return 'invalid_signal';
     }

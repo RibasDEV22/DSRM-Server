@@ -109,7 +109,10 @@ export function createSignalingServer({ env = process.env, graceMs, heartbeatMs 
         if (['create', 'join', 'retry', 'comm_retry'].includes(message.type)) {
           if (client.roomRequestPending) return client.send({ type: 'error', req: message.req, code: 'busy' });
           client.roomRequestPending = true;
-          try { await prepareTurn(client); } finally { client.roomRequestPending = false; }
+          try {
+            const target=message.type==='join'?lobby.rooms.get(message.room):client.player?.room;
+            if (message.type==='create'?message.transport!=='p2p':target&&target.transport!=='p2p') await prepareTurn(client);
+          } finally { client.roomRequestPending = false; }
         }
         if (ws.readyState === WebSocket.OPEN) lobby.receive(client, message);
       }

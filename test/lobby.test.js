@@ -344,3 +344,13 @@ test('global room options and connection-scoped developer access', async t => {
   const session=await host.receive('session',m=>m.room?.country==='BR');
   assert.equal(session.room.transport,'auto');
 });
+
+test('relay-only rooms fail closed without TURN credentials', async t => {
+  const {open}=await fixture(t);
+  const host=await open();
+  await host.receive('welcome');
+  await host.command('create',{...configuration,country:'BR',transport:'relay'},'relay_unavailable');
+  await host.command('create',{...configuration,country:'BR',transport:'p2p'});
+  const session=await host.receive('session',m=>m.room?.transport==='p2p');
+  assert.equal(session.ice.length,0);
+});

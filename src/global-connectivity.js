@@ -23,13 +23,15 @@ export function cloudflareTurn(env, fetcher = fetch) {
   if (!id || !token || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error('Incomplete Cloudflare TURN configuration');
   const ttl = 86400;
   let windowStart = 0, issued = 0;
+  const perIp=new Map();
   return async client => {
     if (client.turnUntil > Date.now() + 3600000) return client.turn;
     if (client.turnPending) return client.turnPending;
     const now = Date.now();
-    if (now - windowStart >= 60000) { windowStart = now; issued = 0; }
-    if (issued >= 60 || (client.turnRetryAt ?? 0) > now) return [];
-    issued++;
+    if (now - windowStart >= 60000) { windowStart = now; issued = 0; perIp.clear(); }
+    const count=perIp.get(client.ip)??0;
+    if (issued >= 60 || count>=8 || (client.turnRetryAt ?? 0) > now) return [];
+    issued++; perIp.set(client.ip,count+1);
     client.turnRetryAt = now + 30000;
     client.turnPending = (async () => {
       try {

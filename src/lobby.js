@@ -42,6 +42,7 @@ export class Lobby {
     player.client = client;
     player.communication = communicationPreferences(message.communication);
     player.trickleIce = message.trickleIce === true;
+    player.commTrickle = message.commTrickle === true;
     client.player = player;
     replaced?.close(1000);
     client.send({ type: 'welcome', v: VERSION, id: player.id, resume: player.token,
@@ -112,11 +113,11 @@ export class Lobby {
       case 'developer_unlock': {
         const allowed = this.authorizeDeveloper(client, message.code);
         client.developerUntil = allowed ? Date.now() + 3600000 : 0;
-        client.send({ type: 'developer_state', authorized: allowed, ttl: allowed ? 3600 : 0 });
+        client.send({ type: 'developer_state', req, authorized: allowed, ttl: allowed ? 3600 : 0 });
         if (!allowed) error = 'developer_denied';
         break;
       }
-      case 'developer_lock': client.developerUntil = 0; client.send({ type: 'developer_state', authorized: false, ttl: 0 }); break;
+      case 'developer_lock': client.developerUntil = 0; client.send({ type: 'developer_state', req, authorized: false, ttl: 0 }); break;
       case 'network_stats': error = this.#networkStats(player, message); break;
       case 'signal': error = this.#signal(player, message); break;
       case 'retry': error = this.#retry(player, message); break;
@@ -143,7 +144,7 @@ export class Lobby {
   }
 
   #roomPing(room) {
-    const values = [...room.links.values()].filter(l => l.pingAt > Date.now() - 10000).map(l => l.ping);
+    const values = [...room.links].filter(([g,l]) => g.client && l.pingAt > Date.now() - 10000).map(([,l]) => l.ping);
     return values.length ? Math.round(values.reduce((a,b) => a+b,0)/values.length) : null;
   }
 
@@ -152,13 +153,16 @@ export class Lobby {
     const room = player.room, now = Date.now();
     if (now - (room.statsAt ?? 0) < 1500) return;
     room.statsAt = now;
+    const seen = new Set();
     for (const row of message.peers) {
       if (!isObject(row) || !integerIn(row.ping, 0, 10000) || !['direct','relay','unknown'].includes(row.route)) continue;
       const guest = [...room.links.keys()].find(g => g.id === row.id && g.client);
       const link = room.links.get(guest);
       if (!link || link.id !== row.link) continue;
       Object.assign(link, { ping: row.ping, route: row.route, pingAt: now });
+      seen.add(guest);
     }
+    for (const [guest, link] of room.links) if (!seen.has(guest)) { delete link.pingAt; delete link.ping; delete link.route; }
     const peers = [...room.links].filter(([g,l]) => g.client && l.pingAt > now - 10000).map(([g,l]) => ({ id:g.id,ping:l.ping,route:l.route }));
     for (const member of room.members) member.client?.send({type:'network_stats',room:room.id,ping:this.#roomPing(room),peers});
     if (now - (room.statsPublished ?? 0) > 5000) { room.statsPublished = now; this.publish(); }
@@ -173,9 +177,11 @@ export class Lobby {
     return createHmac('sha256', this.#passwordKey).update(roomId).update(password).digest();
   }
 
-  #newLink() {
-    return { id: randomUUID(), created: Date.now(), stage: 'offer' };
+  #newLink(transport) {
+    return { id: randomUUID(), created: Date.now(), stage: 'offer', transport };
   }
+
+  #hasTurn(player) { return this.iceServers(player.id, player.client).some(server => server.urls.some(url => /^turns?:/.test(url))); }
 
   #create(player, message) {
     if (player.room) return 'already_in_room';
@@ -186,6 +192,7 @@ export class Lobby {
     if (this.rooms.size >= this.roomLimit) return 'busy';
     if (message.country !== undefined && (typeof message.country !== 'string' || !/^(?:[A-Z]{2})?$/.test(message.country))) return 'invalid';
     if (message.transport !== undefined && !['auto','relay','p2p'].includes(message.transport)) return 'invalid';
+    if (message.transport === 'relay' && !this.#hasTurn(player)) return 'relay_unavailable';
     const id = randomUUID();
     const room = { id, name: message.name.trim(), password: this.#password(id, message.password),
       host: player, limit: message.limit, difficulty: message.difficulty, allowInvasion: message.allowInvasion,
@@ -219,6 +226,7 @@ export class Lobby {
     const room = this.rooms.get(message.room);
     if (!room?.host.client) return 'room_unavailable';
     if (room.members.size >= room.limit) return 'room_full';
+    if (room.transport === 'relay' && !this.#hasTurn(player)) return 'relay_unavailable';
     if (message.role === 'ally') {
       if (!this.#allowPasswordAttempt(player.client.ip)) return 'rate_limited';
       if (!isText(message.password, 64) || message.password.length < 4
@@ -264,7 +272,7 @@ export class Lobby {
       try { candidates = JSON.parse(message.sdp); } catch { return 'invalid_signal'; }
       const countKey = expected === 'offer' ? 'hostIce' : 'guestIce';
       if (!Array.isArray(candidates) || candidates.length < 1 || candidates.length > 10 ||
-          (pair.link[countKey] ?? 0) + candidates.length > 40 ||
+          (pair.link[countKey] ?? 0) + candidates.length > 80 ||
           candidates.some(c => !isObject(c) || typeof c.mid !== 'string' || c.mid.length > 64 ||
             /[\r\n\x00]/.test(c.mid) || !integerIn(c.line,0,0) || typeof c.sdp !== 'string' ||
             c.sdp.length > 1024 || !c.sdp.startsWith('candidate:') || /[\r\n\x00]/.test(c.sdp))) return 'invalid_signal';
@@ -286,7 +294,9 @@ export class Lobby {
     const pair = this.#pair(player, message);
     if (!pair) return 'stale_link';
     if (Date.now() - pair.link.created < 5000) return 'rate_limited';
-    player.room.links.set(pair.guest, this.#newLink());
+    const room=player.room;
+    const mode=room.transport==='p2p'?'p2p':(room.transport==='relay'||(this.#hasTurn(room.host)&&this.#hasTurn(pair.guest)))?'relay':undefined;
+    room.links.set(pair.guest, this.#newLink(mode));
     this.#sessions(player.room);
   }
 
@@ -327,13 +337,17 @@ export class Lobby {
     for (const player of room.members) {
       if (!player.client) continue;
       const members = [...room.members].map(member => {
-        let link;
-        if (player === room.host) link = room.links.get(member)?.id;
-        else if (member === room.host) link = room.links.get(player)?.id;
+        let generation;
+        if (player === room.host) generation = room.links.get(member);
+        else if (member === room.host) generation = room.links.get(player);
+        const link=generation?.id;
         return { id: member.id, role: member.role, character: member.character, online: Boolean(member.client), link,
+          ...(generation?.transport ? { transport:generation.transport } : {}),
           ...(link && player.trickleIce && member.trickleIce ? { trickleIce: true } : {}) };
       });
-      player.client.send({ type: 'session', room: summary, self: player.id, members, ice: this.iceServers(player.id, player.client),
+      const available=this.iceServers(player.id, player.client);
+      const ice=room.transport==='p2p'?available.map(s=>({urls:s.urls.filter(url=>/^stuns?:/.test(url))})).filter(s=>s.urls.length):available;
+      player.client.send({ type: 'session', room: summary, self: player.id, members, ice,
         communication: room.communication.snapshot(player) });
     }
   }
