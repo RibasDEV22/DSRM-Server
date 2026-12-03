@@ -113,7 +113,14 @@ export class Lobby {
       case 'developer_unlock': {
         const allowed = this.authorizeDeveloper(client, message.code);
         client.developerUntil = allowed ? Date.now() + 3600000 : 0;
-        client.send({ type: 'developer_state', req, authorized: allowed, ttl: allowed ? 3600 : 0 });
+        client.send({ type: 'developer_state', req, authorized: allowed, ttl: allowed ? 3600 : 0, ...(allowed ? { grant: this.authorizeDeveloper.issue?.() } : {}) });
+        if (!allowed) error = 'developer_denied';
+        break;
+      }
+      case 'developer_resume': {
+        const allowed = this.authorizeDeveloper.resume?.(message.grant) === true;
+        client.developerUntil = allowed ? Date.now() + 3600000 : 0;
+        client.send({ type: 'developer_state', req, authorized: allowed, ttl: allowed ? 3600 : 0, resume: true });
         if (!allowed) error = 'developer_denied';
         break;
       }

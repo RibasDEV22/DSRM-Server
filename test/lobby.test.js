@@ -354,3 +354,19 @@ test('relay-only rooms fail closed without TURN credentials', async t => {
   const session=await host.receive('session',m=>m.room?.transport==='p2p');
   assert.equal(session.ice.length,0);
 });
+
+
+test('developer grant restores authorization on a new connection and rejects tampering', async t => {
+  const { open } = await fixture(t, {env:{STUN_URLS:'',DEVLOPER_MODE_KEY:'test-key-12345678'}});
+  const first = await open(); await first.receive('welcome');
+  await first.command('developer_unlock',{code:'test-key-12345678'});
+  const {grant} = await first.receive('developer_state');
+  assert.match(grant,/^v1\./);
+  first.socket.terminate();
+  const second = await open(); await second.receive('welcome');
+  await second.command('developer_resume',{grant});
+  assert.equal((await second.receive('developer_state')).authorized,true);
+  const bad=grant.slice(0,-1)+(grant.endsWith('A')?'B':'A');
+  await second.command('developer_resume',{grant:bad},'developer_denied');
+  assert.equal((await second.receive('developer_state')).authorized,false);
+});

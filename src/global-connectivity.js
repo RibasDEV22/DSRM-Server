@@ -1,10 +1,10 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 
 export function developerAccess(env) {
   const key = env.DEVLOPER_MODE_KEY;
   const expected = typeof key === 'string' && key.length >= 12 ? createHash('sha256').update(key).digest() : null;
   const limits = new Map();
-  return (client, code) => {
+  const verifyCode = (client, code) => {
     const now = Date.now();
     for (const [ip, value] of limits) if (value.until <= now) limits.delete(ip);
     let limit = limits.get(client.ip);
@@ -15,6 +15,24 @@ export function developerAccess(env) {
     if (++limit.count > 5 || !expected || typeof code !== 'string' || code.length > 256) return false;
     return timingSafeEqual(expected, createHash('sha256').update(code).digest());
   };
+  // A separate domain-separated signing key; rotating the developer password invalidates all grants.
+  const signing = expected ? createHmac('sha256', expected).update('DSR-NE developer grant v1').digest() : null;
+  const ttlMs = 180 * 24 * 60 * 60 * 1000;
+  const sign = body => createHmac('sha256', signing).update(body).digest('base64url');
+  verifyCode.issue = () => {
+    if (!signing) return undefined;
+    const body = `v1.${Date.now() + ttlMs}.${randomBytes(24).toString('base64url')}`;
+    return `${body}.${sign(body)}`;
+  };
+  verifyCode.resume = token => {
+    if (!signing || typeof token !== 'string' || token.length > 160 || !/^v1\.\d{13}\.[A-Za-z0-9_-]{32}\.[A-Za-z0-9_-]{43}$/.test(token)) return false;
+    const parts = token.split('.');
+    const expires = Number(parts[1]), now = Date.now();
+    if (!Number.isSafeInteger(expires) || expires <= now || expires > now + ttlMs) return false;
+    const body = parts.slice(0, 3).join('.');
+    return timingSafeEqual(Buffer.from(parts[3]), Buffer.from(sign(body)));
+  };
+  return verifyCode;
 }
 
 export function cloudflareTurn(env, fetcher = fetch) {
