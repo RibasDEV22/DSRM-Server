@@ -81,6 +81,7 @@ export class Lobby {
   close() {
     for (const player of this.players.values()) clearTimeout(player.expiration);
     this.players.clear();
+    for (const room of this.rooms.values()) clearTimeout(room.invasion?.timer);
     this.rooms.clear();
     this.#passwordLimits.clear();
   }
@@ -110,6 +111,7 @@ export class Lobby {
       case 'join': error = this.#join(player, message); break;
       case 'leave': this.#leave(player); break;
       case 'keepalive': break;
+      case 'invasion_health': error = this.#invasionHealth(player, message); break;
       case 'developer_unlock': {
         const allowed = this.authorizeDeveloper(client, message.code);
         client.developerUntil = allowed ? Date.now() + 3600000 : 0;
@@ -147,7 +149,8 @@ export class Lobby {
       ...(room.transport ? { transport: room.transport } : {}),
       ...(this.#roomPing(room) !== null ? { ping: this.#roomPing(room) } : {}),
       invasionOpen: room.allowInvasion && room.members.size < room.limit
-        && ![...room.members].some(member => member.role === 'invader') };
+        && [...room.members].filter(member => member.role === 'invader').length < 2
+        && !room.invasion?.timer };
   }
 
   #roomPing(room) {
@@ -246,6 +249,15 @@ export class Lobby {
     Object.assign(player, { room, character, role: message.role });
     room.members.add(player);
     room.links.set(player, this.#newLink());
+    if (player.role === 'invader' && !room.invasion)
+      room.invasion = { id: randomUUID(), states: new Map(), timer: null };
+    if (room.invasion) {
+      // Roster changes cannot inherit a prior member's HP or a pending verdict.
+      clearTimeout(room.invasion.timer);
+      room.invasion.timer = null;
+      for (const member of room.members)
+        if (!room.invasion.states.has(member)) room.invasion.states.set(member, { alive: false, dead: false });
+    }
     this.#update(room);
   }
 
@@ -307,6 +319,60 @@ export class Lobby {
     this.#sessions(player.room);
   }
 
+  #invasionHealth(player, message) {
+    const room = player.room, round = room?.invasion;
+    if (!round || message.room !== room.id || message.round !== round.id ||
+        !integerIn(message.max, 1, 1000000) || !integerIn(message.hp, 0, message.max)) return 'invalid';
+    const state = round.states.get(player);
+    if (!state) return 'invalid';
+    // A missing snapshot or a player already dead on admission is not an elimination.
+    if (!state.dead) {
+      if (message.hp > 0) state.alive = true;
+      else if (state.alive) state.dead = true;
+    }
+    this.#checkInvasion(room);
+  }
+
+  #invasionWinner(room) {
+    const round = room.invasion;
+    if (!round) return null;
+    const defenders = [...room.members].filter(m => m.role === 'host' || m.role === 'ally');
+    const invaders = [...room.members].filter(m => m.role === 'invader');
+    if (!defenders.length || !invaders.length) return null;
+    // Every participant must have supplied a live sample during this round.
+    if ([...defenders, ...invaders].some(m => !round.states.get(m)?.alive)) return null;
+    const defendersDead = defenders.every(m => round.states.get(m).dead);
+    const invadersDead = invaders.every(m => round.states.get(m).dead);
+    return defendersDead && invadersDead ? 'draw' : defendersDead ? 'invaders' : invadersDead ? 'defenders' : null;
+  }
+
+  #checkInvasion(room) {
+    const round = room.invasion;
+    if (!round || round.timer || !this.#invasionWinner(room)) return;
+    // Collect nearly simultaneous terminal HP samples before declaring a result.
+    round.timer = setTimeout(() => {
+      if (room.invasion !== round || !this.rooms.has(room.id)) return;
+      round.timer = null;
+      const winner = this.#invasionWinner(room);
+      if (!winner) return;
+      room.invasion = null; // Exactly-once result, even with duplicate reports.
+      const invaders = [...room.members].filter(m => m.role === 'invader');
+      for (const member of room.members) {
+        const team = member.role === 'invader' ? 'invaders' : 'defenders';
+        const result = winner === 'draw' ? 'draw' : winner === team ? 'win' : 'loss';
+        member.client?.send({ type: 'invasion_result', room: room.id, round: round.id, team, winner, result });
+      }
+      // Keep the host and allies in their current session. Only invaders leave.
+      for (const invader of invaders) {
+        room.members.delete(invader);
+        room.links.delete(invader);
+        this.#detach(invader, 'invasion_finished');
+      }
+      this.#update(room);
+    }, 900);
+    round.timer.unref();
+  }
+
   #leave(player) {
     const room = player.room;
     if (!room) {
@@ -315,12 +381,22 @@ export class Lobby {
     }
     if (player === room.host) {
       this.rooms.delete(room.id);
+      clearTimeout(room.invasion?.timer);
+      room.invasion = null;
       for (const member of room.members) this.#detach(member, 'room_closed');
       this.publish();
       this.publishPresence();
     } else {
       room.members.delete(player);
       room.links.delete(player);
+      if (room.invasion) {
+        // Leaving is not a death. Cancel a pending decision and never award
+        // a victory merely because an opponent quit.
+        clearTimeout(room.invasion.timer);
+        room.invasion.timer = null;
+        room.invasion.states.delete(player);
+        if (![...room.members].some(m => m.role === 'invader')) room.invasion = null;
+      }
       this.#detach(player, 'left');
       this.#update(room);
     }
@@ -355,7 +431,7 @@ export class Lobby {
       const available=this.iceServers(player.id, player.client);
       const ice=room.transport==='p2p'?available.map(s=>({urls:s.urls.filter(url=>/^stuns?:/.test(url))})).filter(s=>s.urls.length):available;
       player.client.send({ type: 'session', room: summary, self: player.id, members, ice,
-        communication: room.communication.snapshot(player) });
+        communication: room.communication.snapshot(player), invasionRound: room.invasion?.id ?? null });
     }
   }
 

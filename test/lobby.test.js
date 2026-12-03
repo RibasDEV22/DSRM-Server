@@ -55,7 +55,7 @@ async function fixture(t, options = {}) {
   };
 }
 
-test('room discovery, capacity, password and the single invader slot', async t => {
+test('room discovery, capacity, password and invasion admission', async t => {
   const { open, http } = await fixture(t);
   const health = await fetch(http + '/healthz');
   assert.equal(health.status, 200);
@@ -79,8 +79,8 @@ test('room discovery, capacity, password and the single invader slot', async t =
   await ally.command('join', { ...entry, role: 'ally', password: 'wrong' }, 'password');
   await invader.command('join', { ...entry, role: 'invader', password: 'embers' }, 'invalid');
   await invader.command('join', { ...entry, role: 'invader' });
-  await visitor.command('join', { ...entry, role: 'invader' }, 'invasion_unavailable');
   await ally.command('join', { ...entry, role: 'ally', password: 'embers' });
+  await visitor.command('join', { ...entry, role: 'invader' }, 'room_full');
   await visitor.command('join', { ...entry, role: 'ally', password: 'embers' }, 'room_full');
   const session = await host.receive('session', msg => msg.members?.length === 3);
   assert.deepEqual(session.members.map(member => member.role), ['host', 'invader', 'ally']);
@@ -369,4 +369,41 @@ test('developer grant restores authorization on a new connection and rejects tam
   const bad=grant.slice(0,-1)+(grant.endsWith('A')?'B':'A');
   await second.command('developer_resume',{grant:bad},'developer_denied');
   assert.equal((await second.receive('developer_state')).authorized,false);
+});
+
+test('invasion resolves both teams, waits for every invader and leaves defenders in room', async t => {
+  const { open } = await fixture(t);
+  const [host, ally, first, second, third] = await Promise.all(Array.from({length:5}, () => open()));
+  await host.command('create', {...configuration, limit: 6});
+  const {room} = await host.receive('session', m => m.room);
+  const entry = {room:room.id,character:identity};
+  await ally.command('join', {...entry, role:'ally', password:'embers'});
+  await first.command('join', {...entry, role:'invader'});
+  await second.command('join', {...entry, role:'invader'});
+  await third.command('join', {...entry, role:'invader'}, 'invasion_unavailable');
+  const {invasionRound:round} = await host.receive('session', m => m.members?.length === 4);
+  const report = (who,hp,r=round) => who.command('invasion_health',{room:room.id,round:r,hp,max:100});
+  for(const p of [host,ally,first,second]) await report(p,100);
+  await report(first,0);
+  await delay(1000);
+  await report(second,100); // still admitted; one death does not end the round
+  await report(second,0);
+  assert.equal((await host.receive('invasion_result')).result,'win');
+  assert.equal((await ally.receive('invasion_result')).result,'win');
+  assert.equal((await first.receive('invasion_result')).result,'loss');
+  assert.equal((await second.receive('invasion_result')).result,'loss');
+  await first.receive('session',m=>m.reason==='invasion_finished');
+  await second.receive('session',m=>m.reason==='invasion_finished');
+  await host.receive('session',m=>m.members?.length===2&&!m.invasionRound);
+  await first.command('join',{...entry,role:'invader'});
+  const {invasionRound:next} = await first.receive('session',m=>m.invasionRound&&m.invasionRound!==round);
+  for(const p of [host,ally,first]) await report(p,100,next);
+  await report(host,0,next);
+  await delay(1000);
+  await report(ally,100,next);
+  await report(ally,0,next);
+  assert.equal((await first.receive('invasion_result')).result,'win');
+  assert.equal((await host.receive('invasion_result')).result,'loss');
+  assert.equal((await ally.receive('invasion_result')).result,'loss');
+  await first.receive('session',m=>m.reason==='invasion_finished');
 });
