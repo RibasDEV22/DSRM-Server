@@ -136,6 +136,7 @@ export class Lobby {
         error = pair && player.adaptiveRelay
           ? this.relayCoordinator.assignment(player.room, pair.guest, { avoid: message.avoid, renew: message.renew === true })
           : 'stale_link';
+        if (!error && pair) { this.#sessions(player.room); this.publish(); }
         break;
       }
       case 'network_stats': error = this.#networkStats(player, message); break;
@@ -156,6 +157,8 @@ export class Lobby {
   #summary(room) {
     return { id: room.id, name: room.name, limit: room.limit, difficulty: room.difficulty,
       allowInvasion: room.allowInvasion, count: room.members.size,
+      ...(this.relayCoordinator ? { server: this.relayCoordinator.config.name,
+        relayRegions: [...new Set([...room.relayPairs.values()].map(p => this.relayCoordinator.config.nodes.find(n => n.id === p.node)?.name).filter(Boolean))] } : {}),
       ...(room.country ? { country: room.country } : {}),
       ...(room.transport ? { transport: room.transport } : {}),
       ...(this.#roomPing(room) !== null ? { ping: this.#roomPing(room) } : {}),
