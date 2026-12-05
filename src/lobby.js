@@ -2,6 +2,8 @@ import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 
 import { Communication, communicationPreferences, COMMUNICATION_VERSION } from './communication.js';
 
+import { InvasionRewards } from './invasion-rewards.js';
+
 export const VERSION = 1;
 const difficulties = new Set(['normal', 'hard', 'very_hard']);
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -12,6 +14,7 @@ const integerIn = (number, min, max) => Number.isInteger(number) && number >= mi
 export class Lobby {
   players = new Map();
   rooms = new Map();
+  rewards = new InvasionRewards();
   #passwordKey = randomBytes(32);
   #passwordLimits = new Map();
 
@@ -61,6 +64,7 @@ export class Lobby {
       client.send({ type: 'session', room: null });
       this.publishPresence();
     }
+    this.rewards.replay(player);
   }
 
   disconnect(client) {
@@ -68,7 +72,10 @@ export class Lobby {
     if (!player || player.client !== client) return;
     player.client = null;
     if (!player.room) {
-      this.players.delete(player.token);
+      if(this.rewards.hasPending(player)){
+        player.expiration=setTimeout(()=>{if(!player.client)this.players.delete(player.token);},this.rewards.ttl*2);
+        player.expiration.unref();
+      }else this.players.delete(player.token);
       this.publishPresence();
       return;
     }
@@ -86,6 +93,7 @@ export class Lobby {
     for (const room of this.rooms.values()) clearTimeout(room.invasion?.timer);
     this.rooms.clear();
     this.#passwordLimits.clear();
+    this.rewards.close();
   }
 
   presence() {
@@ -114,6 +122,7 @@ export class Lobby {
       case 'leave': this.#leave(player); break;
       case 'keepalive': break;
       case 'invasion_health': error = this.#invasionHealth(player, message); break;
+      case 'invasion_reward_receipt': error = this.rewards.receipt(player,message); break;
       case 'developer_unlock': {
         const allowed = this.authorizeDeveloper(client, message.code);
         client.developerUntil = allowed ? Date.now() + 3600000 : 0;
@@ -346,6 +355,7 @@ export class Lobby {
         !integerIn(message.max, 1, 1000000) || !integerIn(message.hp, 0, message.max)) return 'invalid';
     const state = round.states.get(player);
     if (!state) return 'invalid';
+    state.rewardReady=message.rewardReady===true;
     // A missing snapshot or a player already dead on admission is not an elimination.
     if (!state.dead) {
       if (message.hp > 0) state.alive = true;
@@ -383,6 +393,7 @@ export class Lobby {
         const result = winner === 'draw' ? 'draw' : winner === team ? 'win' : 'loss';
         member.client?.send({ type: 'invasion_result', room: room.id, round: round.id, team, winner, result });
       }
+      this.rewards.start(room,round,winner);
       // Keep the host and allies in their current session. Only invaders leave.
       for (const invader of invaders) {
         room.members.delete(invader);
@@ -434,7 +445,10 @@ export class Lobby {
       player.client.send({ type: 'session', room: null, reason });
     } else {
       clearTimeout(player.expiration);
-      this.players.delete(player.token);
+      if(this.rewards.hasPending(player)){
+        player.expiration=setTimeout(()=>{if(!player.client)this.players.delete(player.token);},this.rewards.ttl*2);
+        player.expiration.unref();
+      }else this.players.delete(player.token);
     }
   }
 
