@@ -314,7 +314,12 @@ export class Lobby {
     if (!pair) return 'stale_link';
     if (Date.now() - pair.link.created < 5000) return 'rate_limited';
     const room=player.room;
-    const mode=room.transport==='p2p'?'p2p':(room.transport==='relay'||(this.#hasTurn(room.host)&&this.#hasTurn(pair.guest)))?'relay':undefined;
+    // Auto mode can recover from a failed forced-relay path too. Keep explicit
+    // P2P/relay policies intact, but alternate auto and relay on repeated retries.
+    const canRelay = this.#hasTurn(room.host) && this.#hasTurn(pair.guest);
+    const mode = room.transport === 'p2p' ? 'p2p'
+      : room.transport === 'relay' ? 'relay'
+      : canRelay && pair.link.transport !== 'relay' ? 'relay' : 'auto';
     room.links.set(pair.guest, this.#newLink(mode));
     this.#sessions(player.room);
   }
