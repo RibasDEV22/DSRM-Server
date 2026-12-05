@@ -46,8 +46,14 @@ export function createSignalingServer({ env = process.env, graceMs, heartbeatMs 
 
   const server = createServer({ requestTimeout: 10000, headersTimeout: 10000 }, (req, res) => {
     const healthy = req.url === '/healthz' && req.method === 'GET';
-    res.writeHead(healthy ? 200 : 404, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-    res.end(healthy ? '{"status":"ok","protocol":1}' : '{"error":"not_found"}');
+    const connectivity = req.url === '/connectivity' && req.method === 'GET';
+    res.writeHead(healthy || connectivity ? 200 : 404, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+    res.end(healthy ? '{"status":"ok","protocol":1}' : connectivity ? JSON.stringify({
+      protocol: 1,
+      stunConfigured: localIce('diagnostic').some(server => server.urls.some(url => /^stuns?:/.test(url))),
+      staticTurnConfigured: Boolean(env.TURN_URLS && env.TURN_SHARED_SECRET),
+      cloudflareTurnConfigured: Boolean(env.CLOUDFLARE_TURN_KEY_ID && env.CLOUDFLARE_TURN_API_TOKEN),
+    }) : '{"error":"not_found"}');
   });
   const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_PAYLOAD, perMessageDeflate: false });
   server.on('upgrade', (req, socket, head) => {
@@ -111,7 +117,23 @@ export function createSignalingServer({ env = process.env, graceMs, heartbeatMs 
           client.roomRequestPending = true;
           try {
             const target=message.type==='join'?lobby.rooms.get(message.room):client.player?.room;
-            if (message.type==='create'?message.transport!=='p2p':target&&target.transport!=='p2p') await prepareTurn(client);
+            if (message.type==='create' ? message.transport!=='p2p' : target && target.transport!=='p2p') {
+              // Refresh both sides in parallel: a failed or expired allocation on the
+              // non-requesting side must not permanently disable the relay fallback.
+              const candidates = new Set([client]);
+              if (message.type === 'join' && target?.host.client) {
+                candidates.add(target.host.client);
+              } else if (message.type === 'retry' || message.type === 'comm_retry') {
+                const player = client.player;
+                const peer = [...target.members].find(member => member.id === message.to && member !== player);
+                if (peer?.client && (message.type === 'comm_retry' || player === target.host || peer === target.host)) {
+                  const guest = player === target.host ? peer : player;
+                  const generation = target.links.get(guest);
+                  if (message.type === 'comm_retry' || (generation?.id === message.link && Date.now() - generation.created >= 5000)) candidates.add(peer.client);
+                }
+              }
+              await Promise.all([...candidates].map(prepareTurn));
+            }
           } finally { client.roomRequestPending = false; }
         }
         if (ws.readyState === WebSocket.OPEN) lobby.receive(client, message);
