@@ -407,3 +407,36 @@ test('invasion resolves both teams, waits for every invader and leaves defenders
   assert.equal((await ally.receive('invasion_result')).result,'loss');
   await first.receive('session',m=>m.reason==='invasion_finished');
 });
+
+test('global connectivity diagnostics report configuration without secrets', async t => {
+  const { http } = await fixture(t, {env:{TURN_URLS:'turn:relay.example.test:3478',TURN_SHARED_SECRET:'secret'.repeat(8)}});
+  const response=await fetch(http+'/connectivity');
+  assert.equal(response.status,200);
+  assert.deepEqual(await response.json(),{protocol:1,stunConfigured:true,staticTurnConfigured:true,cloudflareTurnConfigured:false});
+  const stun=iceConfiguration({})('test').flatMap(server=>server.urls);
+  assert.ok(stun.includes('stun:stun.l.google.com:19302'));
+  assert.ok(stun.includes('stun:stun.cloudflare.com:3478'));
+});
+
+test('automatic retry alternates relay and unrestricted ICE with fresh generations', async () => {
+  const {Lobby}=await import('../src/lobby.js');
+  const lobby=new Lobby({iceServers:iceConfiguration({TURN_URLS:'turn:relay.example.test:3478',TURN_SHARED_SECRET:'secret'.repeat(8)}),publish:()=>{}});
+  try {
+    const makeClient=()=>({send(){},close(){}});
+    const host=makeClient(),guest=makeClient();
+    lobby.hello(host,{v:1});lobby.hello(guest,{v:1});
+    lobby.receive(host,{...configuration,type:'create',req:1,transport:'auto'});
+    const room=host.player.room;
+    assert.ok(room);
+    lobby.receive(guest,{type:'join',req:1,room:room.id,character:identity,role:'ally',password:'embers'});
+    let link=room.links.get(guest.player);
+    assert.ok(link);
+    for(const expected of ['relay','auto','relay']){
+      const previous=link.id;link.created=Date.now()-6000;
+      lobby.receive(guest,{type:'retry',req:2,to:host.player.id,link:previous});
+      link=room.links.get(guest.player);
+      assert.notEqual(link.id,previous);
+      assert.equal(link.transport,expected);
+    }
+  } finally {lobby.close();}
+});
