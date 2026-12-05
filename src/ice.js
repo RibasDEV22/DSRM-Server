@@ -2,7 +2,7 @@ import { createHmac } from 'node:crypto';
 
 export function iceConfiguration(env) {
   const urls = (key, fallback) => (env[key] ?? fallback).split(',').map(url => url.trim()).filter(Boolean);
-  const stun = urls('STUN_URLS', 'stun:stun.l.google.com:19302');
+  const stun = urls('STUN_URLS', 'stun:stun.l.google.com:19302,stun:stun.cloudflare.com:3478');
   const turn = urls('TURN_URLS', '');
   const secret = env.TURN_SHARED_SECRET;
   if (stun.length > 4 || stun.some(url => !/^stuns?:[^\s]+$/.test(url))
