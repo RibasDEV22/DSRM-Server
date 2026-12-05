@@ -81,7 +81,7 @@ export class Lobby {
     }
     player.expiration = setTimeout(() => {
       this.#leave(player);
-      this.players.delete(player.token);
+      if(!this.rewards.hasPending(player))this.players.delete(player.token);
     }, this.graceMs);
     player.expiration.unref();
     this.#update(player.room);
