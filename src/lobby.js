@@ -15,8 +15,8 @@ export class Lobby {
   #passwordKey = randomBytes(32);
   #passwordLimits = new Map();
 
-  constructor({ iceServers, authorizeDeveloper = () => false, publish, publishPresence = () => {}, graceMs = 45000, roomLimit = 100, playerLimit = 600 }) {
-    Object.assign(this, { iceServers, authorizeDeveloper, publish, publishPresence, graceMs, roomLimit, playerLimit });
+  constructor({ iceServers, relayCoordinator = null, authorizeDeveloper = () => false, publish, publishPresence = () => {}, graceMs = 45000, roomLimit = 100, playerLimit = 600 }) {
+    Object.assign(this, { iceServers, relayCoordinator, authorizeDeveloper, publish, publishPresence, graceMs, roomLimit, playerLimit });
   }
 
   hello(client, message) {
@@ -42,12 +42,14 @@ export class Lobby {
     player.client = client;
     player.communication = communicationPreferences(message.communication);
     player.trickleIce = message.trickleIce === true;
+    player.adaptiveRelay = Boolean(this.relayCoordinator && message.adaptiveRelay === 1);
     player.commTrickle = message.commTrickle === true;
     client.player = player;
     replaced?.close(1000);
     client.send({ type: 'welcome', v: VERSION, id: player.id, resume: player.token,
       resumed: Boolean(previous), graceMs: this.graceMs,
-      communication: player.communication ? COMMUNICATION_VERSION : undefined });
+      communication: player.communication ? COMMUNICATION_VERSION : undefined,
+      ...(player.adaptiveRelay ? { adaptiveRelay: 1, relayNodes: this.relayCoordinator.config.nodes } : {}) });
     client.send({ type: 'rooms', rooms: this.directory() });
     client.send(this.presence());
     if (player.room) {
@@ -127,6 +129,15 @@ export class Lobby {
         break;
       }
       case 'developer_lock': client.developerUntil = 0; client.send({ type: 'developer_state', req, authorized: false, ttl: 0 }); break;
+      case 'relay_probe': error = player.adaptiveRelay
+        ? this.relayCoordinator.report(player, message.probes) : 'relay_unavailable'; break;
+      case 'relay_request': {
+        const pair = this.#pair(player, message);
+        error = pair && player.adaptiveRelay
+          ? this.relayCoordinator.assignment(player.room, pair.guest, { avoid: message.avoid, renew: message.renew === true })
+          : 'stale_link';
+        break;
+      }
       case 'network_stats': error = this.#networkStats(player, message); break;
       case 'signal': error = this.#signal(player, message); break;
       case 'retry': error = this.#retry(player, message); break;
@@ -202,12 +213,12 @@ export class Lobby {
     if (this.rooms.size >= this.roomLimit) return 'busy';
     if (message.country !== undefined && (typeof message.country !== 'string' || !/^(?:[A-Z]{2})?$/.test(message.country))) return 'invalid';
     if (message.transport !== undefined && !['auto','relay','p2p'].includes(message.transport)) return 'invalid';
-    if (message.transport === 'relay' && !this.#hasTurn(player)) return 'relay_unavailable';
+    if (message.transport === 'relay' && !player.adaptiveRelay && !this.#hasTurn(player)) return 'relay_unavailable';
     const id = randomUUID();
     const room = { id, name: message.name.trim(), password: this.#password(id, message.password),
       host: player, limit: message.limit, difficulty: message.difficulty, allowInvasion: message.allowInvasion,
       country: message.country || '', transport: message.transport || null,
-      members: new Set([player]), links: new Map(), communication: new Communication() };
+      members: new Set([player]), links: new Map(), relayPairs: new Map(), communication: new Communication() };
     Object.assign(player, { room, character, role: 'host' });
     this.rooms.set(id, room);
     this.#update(room);
@@ -236,7 +247,8 @@ export class Lobby {
     const room = this.rooms.get(message.room);
     if (!room?.host.client) return 'room_unavailable';
     if (room.members.size >= room.limit) return 'room_full';
-    if (room.transport === 'relay' && !this.#hasTurn(player)) return 'relay_unavailable';
+    if (room.transport === 'relay' && !(player.adaptiveRelay && room.host.adaptiveRelay) &&
+        (!this.#hasTurn(player) || !this.#hasTurn(room.host))) return 'relay_unavailable';
     if (message.role === 'ally') {
       if (!this.#allowPasswordAttempt(player.client.ip)) return 'rate_limited';
       if (!isText(message.password, 64) || message.password.length < 4
@@ -316,7 +328,8 @@ export class Lobby {
     const room=player.room;
     // Auto mode can recover from a failed forced-relay path too. Keep explicit
     // P2P/relay policies intact, but alternate auto and relay on repeated retries.
-    const canRelay = this.#hasTurn(room.host) && this.#hasTurn(pair.guest);
+    const adaptive = room.host.adaptiveRelay && pair.guest.adaptiveRelay;
+    const canRelay = !adaptive && this.#hasTurn(room.host) && this.#hasTurn(pair.guest);
     const mode = room.transport === 'p2p' ? 'p2p'
       : room.transport === 'relay' ? 'relay'
       : canRelay && pair.link.transport !== 'relay' ? 'relay' : 'auto';
@@ -371,6 +384,7 @@ export class Lobby {
       for (const invader of invaders) {
         room.members.delete(invader);
         room.links.delete(invader);
+        this.relayCoordinator?.release(room, invader);
         this.#detach(invader, 'invasion_finished');
       }
       this.#update(room);
@@ -386,6 +400,7 @@ export class Lobby {
     }
     if (player === room.host) {
       this.rooms.delete(room.id);
+      for (const guest of room.relayPairs.keys()) this.relayCoordinator?.release(room, guest);
       clearTimeout(room.invasion?.timer);
       room.invasion = null;
       for (const member of room.members) this.#detach(member, 'room_closed');
@@ -394,6 +409,7 @@ export class Lobby {
     } else {
       room.members.delete(player);
       room.links.delete(player);
+      this.relayCoordinator?.release(room, player);
       if (room.invasion) {
         // Leaving is not a death. Cancel a pending decision and never award
         // a victory merely because an opponent quit.
@@ -431,6 +447,7 @@ export class Lobby {
         const link=generation?.id;
         return { id: member.id, role: member.role, character: member.character, online: Boolean(member.client), link,
           ...(generation?.transport ? { transport:generation.transport } : {}),
+          ...(link && player.adaptiveRelay && member.adaptiveRelay && room.transport !== 'p2p' ? { adaptiveRelay: 1 } : {}),
           ...(link && player.trickleIce && member.trickleIce ? { trickleIce: true } : {}) };
       });
       const available=this.iceServers(player.id, player.client);

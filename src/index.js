@@ -4,6 +4,7 @@ import { pathToFileURL } from 'node:url';
 import { WebSocket, WebSocketServer } from 'ws';
 import { iceConfiguration } from './ice.js';
 import { Lobby } from './lobby.js';
+import { clusterConfig, RelayCoordinator, BinaryRelay, signedHealth } from './relay.js';
 import { cloudflareTurn, developerAccess } from './global-connectivity.js';
 
 const WS_PATH = '/v1/lobby';
@@ -12,6 +13,9 @@ const RATE_PER_SECOND = 10;
 const RATE_BURST = 25;
 
 export function createSignalingServer({ env = process.env, graceMs, heartbeatMs = 15000 } = {}) {
+  const cluster = clusterConfig(env);
+  const relay = cluster.enabled ? new BinaryRelay(cluster, heartbeatMs) : null;
+  const coordinator = cluster.enabled && cluster.role === 'master-relay' ? new RelayCoordinator(cluster, () => relay.sockets.size) : null;
   const localIce = iceConfiguration(env);
   const prepareTurn = cloudflareTurn(env);
   const iceServers = (id, client) => [...localIce(id), ...(client.turnUntil > Date.now() ? client.turn : [])];
@@ -32,7 +36,7 @@ export function createSignalingServer({ env = process.env, graceMs, heartbeatMs 
     }, 75);
     pendingPresence.unref();
   };
-  const lobby = new Lobby({ graceMs, iceServers, authorizeDeveloper: developerAccess(env), publishPresence, publish: () => {
+  const lobby = new Lobby({ graceMs, iceServers, relayCoordinator: coordinator, authorizeDeveloper: developerAccess(env), publishPresence, publish: () => {
     if (pendingBroadcast) return;
     pendingBroadcast = setTimeout(() => {
       pendingBroadcast = undefined;
@@ -45,6 +49,15 @@ export function createSignalingServer({ env = process.env, graceMs, heartbeatMs 
   } });
 
   const server = createServer({ requestTimeout: 10000, headersTimeout: 10000 }, (req, res) => {
+    if (req.method === 'GET' && req.url === '/v1/relay/health') {
+      const sample = relay ? signedHealth(cluster, relay.sockets.size) : null;
+      res.writeHead(sample ? 200 : 503, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      return res.end(JSON.stringify(sample || { error: 'relay_disabled' }));
+    }
+    if (req.method === 'GET' && req.url === '/v1/relay/nodes') {
+      res.writeHead(coordinator ? 200 : 503, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      return res.end(JSON.stringify(coordinator ? { v: 1, nodes: cluster.nodes } : { error: 'not_master' }));
+    }
     const healthy = req.url === '/healthz' && req.method === 'GET';
     const connectivity = req.url === '/connectivity' && req.method === 'GET';
     res.writeHead(healthy || connectivity ? 200 : 404, { 'content-type': 'application/json', 'cache-control': 'no-store' });
@@ -53,17 +66,23 @@ export function createSignalingServer({ env = process.env, graceMs, heartbeatMs 
       stunConfigured: localIce('diagnostic').some(server => server.urls.some(url => /^stuns?:/.test(url))),
       staticTurnConfigured: Boolean(env.TURN_URLS && env.TURN_SHARED_SECRET),
       cloudflareTurnConfigured: Boolean(env.CLOUDFLARE_TURN_KEY_ID && env.CLOUDFLARE_TURN_API_TOKEN),
+      ...(cluster.enabled ? { adaptiveRelay: 1, server: cluster.name, region: cluster.region, role: cluster.role } : {}),
     }) : '{"error":"not_found"}');
   });
   const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_PAYLOAD, perMessageDeflate: false });
   server.on('upgrade', (req, socket, head) => {
     const fail = (status, label) => socket.end(`HTTP/1.1 ${status} ${label}\r\nConnection: close\r\n\r\n`);
-    if (req.url !== WS_PATH) return fail(404, 'Not Found');
+    if (req.url !== WS_PATH && req.url !== '/v1/relay') return fail(404, 'Not Found');
     // Native clients have no Origin. Prevent ordinary webpages from using a visitor as a lobby client.
     if (req.headers.origin) return fail(403, 'Forbidden');
     const forwarded = env.RENDER === 'true' && typeof req.headers['x-forwarded-for'] === 'string'
       ? req.headers['x-forwarded-for'].split(',').at(-1).trim() : '';
     const ip = isIP(forwarded) ? forwarded : req.socket.remoteAddress;
+    if (req.url === '/v1/relay') {
+      if (!relay) return fail(503, 'Service Unavailable');
+      return relay.upgrade(req, socket, head, ip);
+    }
+    if (cluster.enabled && cluster.role === 'relay') return fail(503, 'Service Unavailable');
     if (clients.size >= 600 || (byIp.get(ip) ?? 0) >= 24) return fail(429, 'Too Many Requests');
     wss.handleUpgrade(req, socket, head, ws => wss.emit('connection', ws, ip));
   });
@@ -142,6 +161,7 @@ export function createSignalingServer({ env = process.env, graceMs, heartbeatMs 
   });
 
   const heartbeat = setInterval(() => {
+    if (coordinator) coordinator.cleanup();
     for (const client of clients) {
       if (!client.alive) { client.ws.terminate(); continue; }
       client.alive = false;
@@ -154,11 +174,13 @@ export function createSignalingServer({ env = process.env, graceMs, heartbeatMs 
     clearTimeout(pendingPresence);
     clearInterval(heartbeat);
     lobby.close();
+    relay?.close();
   });
 
   return { server, stop(callback) {
     for (const client of clients) client.ws.terminate();
     wss.close();
+    relay?.close();
     server.close(callback);
   } };
 }
